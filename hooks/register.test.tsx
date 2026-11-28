@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Run } from '../types'
-import { estimate, eta, parse, readOptions, span, windowSteps, projects } from './data'
+import { estimate, eta, parse, placeGpus, readOptions, span, windowSteps, projects } from './data'
 import { clusterRuns, gpuCount, parseSlurm, projectOfDir, slurmSeconds } from './slurm'
 
 const PANE = {
@@ -98,6 +98,10 @@ function world(on: any, extra: { stdin?: (text: string) => void; model?: string;
     stored.set(e.key, e.value)
     return { value: undefined }
   })
+  on('store.delete', (_: unknown, e: { key: string }) => {
+    stored.delete(e.key)
+    return { value: undefined }
+  })
   on('fs.read', () => ({ value: line({ project: 'tta', title: 'TTA 崩塌机理', workers: ['local', 'gpu1', 'gpu1b', 'gpu2'] }) }))
   on('process.run', (_: unknown, e: { init?: { stdin?: string } }) => {
     const stdin = e.init?.stdin ?? ''
@@ -138,11 +142,12 @@ test('the open project shows its stages, its running run with a trend estimate, 
     expect(await ui.find({ type: 'Text', text: /^zombie/ })).toBeUndefined()
     if (surface !== 'terminal') {
       const alts = (await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)
-      // The strip on top counts across projects; the project's own row counts its ended runs.
-      expect(alts).toContain('1 运行 · 1 今日完成 · 1 失败 · 1 失联')
-      expect(alts).toContain('1 完成 · 1 失败 · 1 失联')
       expect(alts).toContain('✔入口探针 ●Gate 验证 ○全量')
     }
+    // At the pane's usual width the counts read as words: across projects on top,
+    // the project's ended runs under it.
+    expect((await ui.find({ type: 'Text', text: /今日完成/ }))?.text).toBe('1 运行 · 1 今日完成 · 1 失败 · 1 失联')
+    expect((await ui.find({ type: 'Text', text: /^1 完成/ }))?.text).toBe('1 完成 · 1 失败 · 1 失联')
     // The finished project waits folded under the idle group.
     expect((await ui.find({ type: 'Text', text: /闲置/ }))?.text).toContain('闲置 1')
     expect((await ui.find({ type: 'Text', text: /连不上/ }))?.text).toContain('1 台机器连不上')
@@ -164,7 +169,7 @@ test('the server tab shows each machine once with its GPUs', { options: WORKERS 
   expect((await ui.findAll({ type: 'Text', text: /^● gpu1/ })).map(one => one.text)).toEqual(['● gpu1'])
   const alts = (await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)
   expect(alts).toContain('0 100% 9G/80G alice；1 0% 0G/80G 空闲')
-  expect((await ui.find({ type: 'Text', text: /连不上/ }))?.text).toContain('Connection refused')
+  expect((await ui.find({ type: 'Text', text: /gpu2 连不上/ }))?.text).toContain('Connection refused')
   await ui.press({ key: 'tab-exp' })
   await ui.unmount()
 })
@@ -266,7 +271,7 @@ test('nineteen stages fold to the finished count, the current one and what follo
 test('the hub output parses machines, GPUs and project records', () => {
   const parsed = parse(STDOUT)
   expect(parsed.hosts.map(host => host.hostname)).toEqual(['hub', 'box17', 'box17', undefined])
-  expect(parsed.hosts[0]!.gpus![0]).toEqual({ index: 0, name: 'A100 80GB PCIe', util: 100, memUsed: 9022, memTotal: 81920, users: ['alice'] })
+  expect(parsed.hosts[0]!.gpus![0]).toEqual({ index: 0, uuid: 'GPU-a', pids: [], name: 'A100 80GB PCIe', util: 100, memUsed: 9022, memTotal: 81920, users: ['alice'] })
   expect(parsed.notes).toEqual([{ project: 'tta', root: '/home/me/research/tta', sig: 'abc123', text: '11-21 GATE-A: receipt; P1 met on seeds 1-3' }])
   expect(parsed.runs.find(one => one.id === 's1')!.file).toBe(`${DIR}/tta--s1.json`)
 })
@@ -398,6 +403,9 @@ const CLUSTER = [
   '501, 97, 10395, 81920',
   '502, 0, 14277, 81920',
   '502, 3, 100, 81920',
+  '@@JOBIDX',
+  '501 3',
+  '502 0-1',
 ].join('\n')
 const WITH_CLUSTER = STDOUT.replace('@@HUB', `${CLUSTER}\n@@HUB`)
 const CLUSTERS = { workers: 'local,gpu1,gpu1b,gpu2', clusters: 'gpuc' }
@@ -454,8 +462,11 @@ test('a cluster is drawn like a machine: its jobs as runs, its GPUs with their l
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     // In the project, a cluster job reads as a run on a machine: its node, its progress.
-    // c1 and ev_x on the cluster's node gpu1, and lr3e-4 on the worker of that name.
-    expect((await ui.findAll({ type: 'Text', text: /^gpu1$/ })).length).toBe(3)
+    // c1 and ev_x on the cluster's node gpu1, by the GPUs Slurm gave them;
+    // lr3e-4 on the worker of that name, whose GPU it does not say.
+    expect((await ui.find({ type: 'Text', text: /^gpu1:3$/ }))?.text).toBe('gpu1:3')
+    expect((await ui.find({ type: 'Text', text: /^gpu1:0,1$/ }))?.text).toBe('gpu1:0,1')
+    expect((await ui.findAll({ type: 'Text', text: /^gpu1$/ })).length).toBe(1)
     expect((await ui.find({ type: 'Text', text: /^ev_x$/ }))?.text).toBe('ev_x')
     expect(await ui.find({ type: 'Text', text: /时限/ })).toBeUndefined()
     await ui.press({ key: 'detail-tta' })
@@ -467,7 +478,7 @@ test('a cluster is drawn like a machine: its jobs as runs, its GPUs with their l
     expect((await ui.find({ type: 'Text', text: /已分配/ }))?.text).toBe('GPU 3/16 已分配 · 你 3 · 空闲 13 · 排队 2（你 1 · Priority）')
     if (surface === 'desktop') {
       const alts = (await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)
-      expect(alts).toContain('gpu1 97% 10G/80G c1 · 剩 ~2d；gpu1 0% 14G/80G ev_x · 剩 ~23h · 空转；gpu1 3% 0G/80G ev_x · 剩 ~23h · 空转')
+      expect(alts).toContain('gpu1:3 97% 10G/80G c1 · 剩 ~2d；gpu1:0 0% 14G/80G ev_x · 剩 ~23h · 空转；gpu1:1 3% 0G/80G ev_x · 剩 ~23h · 空转')
       // The title line's meters: CPU and memory allocated across the cluster.
       expect(alts).toContain('CPU 19% MEM 0%')
     } else {
@@ -519,7 +530,7 @@ test('a new session draws the last fetch at once and leads with its own project'
   const fetched: string[] = []
   const stored = world(on, { stdin: text => fetched.push(text) })
   // Another session fetched a minute ago: its snapshot is shared.
-  stored.set('snapshot', {
+  stored.set('snapshot-v9', {
     runs: [{ id: 'o1', project: 'other', stage: 'a', name: 'other-run', host: 'h', where: 'h', status: 'running', step: 1, total: 9, updated: now - 60 }],
     plans: [
       { project: 'tta', title: 'TTA 崩塌机理', stages: [{ id: 'probe', title: '入口探针', status: 'done' }], status: 'done', updated: 1, where: 'local' },
@@ -543,4 +554,94 @@ test('a new session draws the last fetch at once and leads with its own project'
   expect(at('TTA 崩塌机理')).toBeLessThan(at('别的项目'))
   expect(await ui.find({ type: 'Button', key: 'close-tta' })).toBeTruthy()
   await ui.unmount()
+})
+
+test('a run is placed on its GPUs: by its pid in nvidia-smi, or by the GPUs it names', { options: { workers: 'local,gpu7', clusters: '' } }, async ($, on) => {
+  const stdout = [
+    '@@HOST local',
+    `@@FILE ${DIR}/tta.plan.json`,
+    line({ kind: 'plan', project: 'tta', title: 'TTA', updated: 1, stages: [{ id: 'gate', title: 'Gate' }] }),
+    // Found by its process: pid 4242 runs on GPU 1.
+    `@@FILE ${DIR}/tta--a.json`,
+    line({ id: 'a', project: 'tta', stage: 'gate', name: 'by-pid', status: 'running', step: 1, total: 9, updated: now, pid: 4242 }),
+    // Registered from outside for another machine, naming its GPUs.
+    `@@FILE ${DIR}/tta--b.json`,
+    line({ id: 'b', project: 'tta', stage: 'gate', name: 'by-flag', status: 'running', step: 1, total: 9, updated: now, host: 'gpu7', gpu: '0,1' }),
+    '@@SYS hub 64 1 1000 900',
+    '@@GPU',
+    '0, GPU-a, NVIDIA A100, 90, 9000, 81920',
+    '1, GPU-b, NVIDIA A100, 95, 9000, 81920',
+    '@@APPS',
+    'GPU-b,9000,alice,4242',
+    '@@HOST gpu7',
+    '@@SYS box7 64 1 1000 900',
+    '@@GPU',
+    '0, GPU-c, NVIDIA A800, 99, 9000, 81920',
+    '1, GPU-d, NVIDIA A800, 99, 9000, 81920',
+    '@@HUB',
+    '',
+  ].join('\n')
+  world(on, { stdout })
+  await $.session.start({ cwd: '/home/me/research/tta', surface: 'desktop', isInteractive: true })
+  await $.command.run(status(''))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^hub:1$/ }))?.text).toBe('hub:1')
+  expect((await ui.find({ type: 'Text', text: /^gpu7:0,1$/ }))?.text).toBe('gpu7:0,1')
+  await ui.press({ key: 'tab-srv' })
+  // On the resources tab the GPU shows the run on it, not only the user.
+  const alts = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt))
+  expect(alts.some(alt => alt.includes('1 95% 9G/80G by-pid'))).toBe(true)
+  expect(alts.some(alt => alt.includes('0 99% 9G/80G by-flag；1 99% 9G/80G by-flag'))).toBe(true)
+  await ui.unmount()
+})
+
+test('a run registered from elsewhere is found by its id in a GPU process command line', () => {
+  const stdout = [
+    '@@HOST local',
+    `@@FILE ${DIR}/tta--s1.json`,
+    line({ id: 'grid-A_lr3_s1', project: 'tta', stage: 'gate', status: 'running', updated: now }),
+    `@@FILE ${DIR}/tta--s2.json`,
+    line({ id: 'grid-A_lr3_s2', project: 'tta', stage: 'gate', status: 'running', updated: now }),
+    `@@FILE ${DIR}/tta--vague.json`,
+    line({ id: 'A1', project: 'tta', stage: 'gate', status: 'running', updated: now }),
+    '@@SYS hub 64 1 1000 900',
+    '@@HOST gpu7',
+    '@@SYS box7 64 1 1000 900',
+    '@@GPU',
+    '0, GPU-c, NVIDIA A800, 99, 9000, 81920',
+    '1, GPU-d, NVIDIA A800, 99, 9000, 81920',
+    '@@APPS',
+    'GPU-c,9000,me,777,python scripts/sweep.py --exp A --lr 3 --seed 1 --out a,b',
+    'GPU-d,9000,me,778,python scripts/sweep.py --exp A --lr 3 --seed 2',
+    '@@HUB',
+    '',
+  ].join('\n')
+  const parsed = parse(stdout)
+  expect(parsed.hosts[1]!.gpus![0]!.cmds).toEqual(['python scripts/sweep.py --exp A --lr 3 --seed 1 --out a,b'])
+  const placed = placeGpus(parsed.runs, parsed.hosts)
+  const at = (id: string) => placed.find(run => run.id === id)!
+  // Found on gpu7, though its file lives on the hub: the match names the machine too.
+  expect([at('grid-A_lr3_s1').host, at('grid-A_lr3_s1').gpus]).toEqual(['gpu7', [0]])
+  expect(at('grid-A_lr3_s2').gpus).toEqual([1])
+  // An id with fewer than two telling words is never guessed.
+  expect(at('A1').gpus).toBeUndefined()
+})
+
+test('sessions share one fetch: a fresh shared one is adopted, a stale one is renewed by whoever takes the lock', { options: WORKERS }, async ($, on) => {
+  const fetched: string[] = []
+  const stored = world(on, { stdin: text => fetched.push(text) })
+  on('session.attach', (_: unknown, e: { clientId: string }) => ({ clientId: e.clientId }))
+  // Another session holds the lock for a fetch it started a minute ago: this one waits for it.
+  stored.set('fetch-lock', { by: 'someone-else', at: now - 60 })
+  await $.session.start({ cwd: '/home/me/research/tta', surface: null, isInteractive: false })
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+  expect(fetched.filter(text => text.includes('@@HUB')).length).toBe(0)
+  // A lock left by a session that went away (older than three minutes) is taken over.
+  stored.set('fetch-lock', { by: 'someone-else', at: now - 600 })
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:2' })
+  await $.command.run(status(''))
+  expect(fetched.filter(text => text.includes('@@HUB')).length).toBeGreaterThanOrEqual(1)
+  // The fetch is shared under this version's key, and the lock is let go.
+  expect((stored.get('snapshot-v9') as { fetchedAt: number }).fetchedAt).toBeGreaterThan(0)
+  expect(stored.get('fetch-lock')).toBeUndefined()
 })

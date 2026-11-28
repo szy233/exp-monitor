@@ -81,6 +81,16 @@ Every job you start on any server must report, with the project and one of the p
   $R --stage gate --status running --total 1 && cmd ... && $R --status done || $R --status failed --note "exit $?"
   ```
 
+The pane shows which GPUs a run is on (`gpu-b:2`). Inside the training process `ExpStatus`
+records its pid and `CUDA_VISIBLE_DEVICES` by itself. When you register a run from outside it
+(a sidecar, a launch script, the command line), say where it runs: `--host <alias as the hub
+reaches it>` when that is not the machine you run the command on, and `--gpu <ids>` with the
+numbers `nvidia-smi` gives the GPUs on that machine (`--gpu 2`, `--gpu 0,1`):
+
+```bash
+python3 ~/.exp_status/exp_status.py --project tta --id lr3-s1 --stage gate --status running --total 300000 --step 120000 --host gpu-b --gpu 2
+```
+
 Use a distinct `--id` per run (stage, config, seed). Queued jobs may be reported up front with
 `--status queued`. Do not delete status files of finished runs; `--clear <id>` removes one the
 person asks to drop.

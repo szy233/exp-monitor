@@ -41,7 +41,7 @@ DEFAULT_PROJECT = os.environ.get("EXP_PROJECT", "default")
 
 class ExpStatus:
     def __init__(self, id, stage="other", name=None, total=None, project=DEFAULT_PROJECT,
-                 dir=DEFAULT_DIR, every=10.0, note=None, spark=None, slurm_job=None):
+                 dir=DEFAULT_DIR, every=10.0, note=None, spark=None, slurm_job=None, gpu=None):
         self.dir = os.path.expanduser(dir)
         os.makedirs(self.dir, exist_ok=True)
         self.path = os.path.join(self.dir, f"{_safe(project)}--{_safe(id)}.json")
@@ -64,6 +64,7 @@ class ExpStatus:
             "metrics": {},
             "note": note,
             **_slurm(slurm_job),
+            **_where(gpu, own=True),
         }
         self._write()
 
@@ -178,6 +179,27 @@ def _slurm(job=None):
     return {"slurmJob": job, **({"host": node} if node else {})}
 
 
+def _where(gpu=None, host=None, own=False):
+    """Which GPUs a run is on, so the pane can say `gpu7:2`.
+
+    From inside the training process (`own`): its pid, which the pane finds
+    in nvidia-smi, and CUDA_VISIBLE_DEVICES when it names GPUs. From outside
+    (a sidecar, the command line): the `gpu` and `host` given. In a Slurm job
+    the visible indices are the job's own, not the node's: the pane asks Slurm.
+    """
+    out = {}
+    if own:
+        out["pid"] = os.getpid()
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        if gpu is None and visible and not os.environ.get("SLURM_JOB_ID"):
+            gpu = visible
+    if gpu is not None and str(gpu).strip():
+        out["gpu"] = str(gpu).strip()
+    if host:
+        out["host"] = host
+    return out
+
+
 def _safe(id):
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in str(id))
 
@@ -212,6 +234,8 @@ def main():
     p.add_argument("--total", type=float)
     p.add_argument("--note")
     p.add_argument("--slurm-job", metavar="ID", help="the Slurm job this run is, when reporting it from outside the job")
+    p.add_argument("--gpu", metavar="IDS", help="the GPUs the run is on, as nvidia-smi numbers them: 2, or 0,1")
+    p.add_argument("--host", metavar="ALIAS", help="the machine the run is on, as the hub reaches it, when it is not this one")
     p.add_argument("--metric", action="append", default=[], help="key=value, repeatable")
     p.add_argument("--clear", metavar="ID", help="delete a run's status file")
     p.add_argument("--dir", default=DEFAULT_DIR)
@@ -252,6 +276,7 @@ def main():
     if data["status"] in ("done", "failed", "killed"):
         data["finished"] = now
     data.update(_slurm(a.slurm_job))
+    data.update(_where(a.gpu, a.host))
     data["updated"] = now
     _dump(path, data)
 

@@ -2,7 +2,7 @@
 // hub runs, parsing what they print, estimates, and the views drawn from them.
 
 import type { Digest, Gpu, HostState, Plan, Run, RunStatus, Snapshot, Stage, StageStatus } from '../types'
-import { clusterScript, parseSlurm } from './slurm'
+import { clusterScript, gpuList, parseSlurm } from './slurm'
 
 export type Options = {
   hub: string
@@ -51,7 +51,8 @@ function workerScript(dir: string) {
     `c1=$(awk '/^cpu /{printf "%.0f %.0f", $2+$3+$4+$7+$8+$9, $5+$6}' /proc/stat); sleep 0.5; c2=$(awk '/^cpu /{printf "%.0f %.0f", $2+$3+$4+$7+$8+$9, $5+$6}' /proc/stat); echo "@@CPU $c1 $c2"`,
     'if command -v nvidia-smi >/dev/null 2>&1; then',
     '  echo @@GPU; nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits',
-    '  echo @@APPS; nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits | while IFS=", " read u p m; do echo "$u,$m,$(ps -o user= -p "$p" 2>/dev/null)"; done',
+    // Each process: its GPU, memory, user, pid and command line (last: it may hold commas).
+    `  echo @@APPS; nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits | while IFS=", " read u p m; do [ "$p" -gt 0 ] 2>/dev/null || continue; echo "$u,$m,$(ps -o user= -p "$p" 2>/dev/null),$p,$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null | cut -c1-300)"; done`,
     'fi',
     'true',
   ].join('\n')
@@ -146,6 +147,8 @@ function toRun(raw: Record<string, unknown>, where: string, file?: string): Run 
     note: raw.note === undefined || raw.note === null ? undefined : String(raw.note),
     where,
     file,
+    pid: num(raw, 'pid'),
+    gpu: raw.gpu === undefined || raw.gpu === null ? undefined : String(raw.gpu),
     slurm: raw.slurmJob ? { id: String(raw.slurmJob), name: String(raw.name ?? id), state: '', elapsed: 0, gpus: 0 } : undefined,
   }
 }
@@ -311,6 +314,8 @@ export function parse(stdout: string): Parsed {
       const [index, uuid, name, util, used, total] = text.split(/,\s*/)
       const gpu: Gpu = {
         index: Number(index),
+        uuid: uuid || undefined,
+        pids: [],
         name: (name ?? '').replace(/^NVIDIA\s+/, ''),
         util: Number(util) || 0,
         memUsed: Number(used) || 0,
@@ -322,10 +327,14 @@ export function parse(stdout: string): Parsed {
         if (uuid) uuids.set(uuid, gpu)
       }
     } else if (section === 'apps' && text) {
-      const [uuid, , user] = text.split(',')
+      const [uuid, , user, pid, ...cmd] = text.split(',')
       const gpu = uuid ? uuids.get(uuid) : undefined
       const who = (user ?? '').trim()
       if (gpu && who && !gpu.users.includes(who)) gpu.users.push(who)
+      if (gpu && Number(pid) > 0) {
+        gpu.pids = [...(gpu.pids ?? []), Number(pid)]
+        gpu.cmds = [...(gpu.cmds ?? []), cmd.join(',').trim()]
+      }
     } else if (chunk) {
       chunk.lines.push(line)
     } else if (text && section === 'files') {
@@ -601,7 +610,17 @@ export function summary(snap: Snapshot, opts: Options, now: number): string {
   const views = projects(snap, opts)
   const live = views.reduce((n, view) => n + view.live.length, 0)
   const machine = new Map(snap.hosts.flatMap(host => [host.host, ...(host.aliases ?? [])].map(alias => [alias, host.hostname ?? host.host] as const)))
-  const hostOf = (run: Run) => run.slurm?.node ?? (run.host === run.where ? machine.get(run.where) ?? run.host : run.host)
+  // A machine by its shortest name, as the pane shows it; on a tie, the configured alias.
+  const shortest = (host: HostState) =>
+    [host.host, ...(host.aliases ?? []), host.hostname]
+      .filter((name): name is string => Boolean(name) && name !== 'local')
+      .map(name => name.replace(/^[^@]*@/, ''))
+      .sort((a, b) => a.length - b.length)[0] ?? host.host
+  const hostOf = (run: Run) => {
+    const found = run.slurm ? undefined : machineOf(run, snap.hosts)
+    const place = run.slurm?.node ?? (found ? shortest(found) : run.host === run.where ? machine.get(run.where) ?? run.host : run.host)
+    return place + (run.gpus?.length ? `:${gpuText(run.gpus)}` : '')
+  }
   const lines = [`${clock(snap.fetchedAt)} 同步 · ${views.length} 个项目 · ${live} 个运行中`]
   for (const view of views.filter(one => !one.isIdle)) {
     const done = view.stages.filter(stage => stage.status === 'done').length
@@ -648,4 +667,109 @@ export function totals(views: ProjectView[], at: number): Totals {
     }
   }
   return out
+}
+
+/** The machine a run is on: the one it names (`--host`), else the one its file was read on. */
+export function machineOf(run: Run, hosts: HostState[]): HostState | undefined {
+  const names = (host: HostState) => [host.host, host.hostname, ...(host.aliases ?? [])]
+  return hosts.find(host => names(host).includes(run.host)) ?? hosts.find(host => names(host).includes(run.where))
+}
+
+/**
+ * The GPUs each running run is on, numbered as on its machine: the ones its
+ * file names (numbers, or UUIDs matched against the machine's), else the ones
+ * whose processes include its pid. A cluster job's come from Slurm already.
+ */
+export function placeGpus(runs: Run[], hosts: HostState[]): Run[] {
+  const placed = runs.map(run => {
+    if (run.gpus?.length || run.status !== 'running') return run
+    const machine = machineOf(run, hosts)
+    const gpus = machine?.gpus ?? []
+    const found: number[] = []
+    for (const part of (run.gpu ?? '').split(',').map(one => one.trim()).filter(Boolean)) {
+      if (part.startsWith('GPU-')) {
+        const gpu = gpus.find(one => one.uuid === part)
+        if (gpu) found.push(gpu.index)
+      } else found.push(...gpuList(part))
+    }
+    if (found.length === 0 && run.pid) found.push(...gpus.filter(gpu => gpu.pids?.includes(run.pid!)).map(gpu => gpu.index))
+    return found.length ? { ...run, gpus: [...new Set(found)].sort((a, b) => a - b) } : run
+  })
+  return byCommand(placed, hosts)
+}
+
+/** The words of a run's id a command line should hold: the ones with digits, or all when too few. */
+export function runWords(run: Run): string[] {
+  const words = (text: string) =>
+    text
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(word => word.length >= 2)
+  const ofId = words(run.id).filter(word => word !== run.project.toLowerCase())
+  const pick = (list: string[]) => {
+    const numbered = list.filter(word => /\d/.test(word))
+    return numbered.length >= 2 ? numbered : list.length >= 2 ? list : []
+  }
+  return pick(ofId).length ? pick(ofId) : pick(words(shortName(run.name)))
+}
+
+/** A command line's words, with each `--key value` also joined up: `lr3`, `seed1`, `s1`. */
+export function commandWords(cmd: string): Set<string> {
+  const out = new Set<string>()
+  const args = cmd.toLowerCase().split(/\s+/).filter(Boolean)
+  args.forEach((arg, i) => {
+    for (const word of arg.split(/[^a-z0-9]+/)) if (word) out.add(word)
+    const next = args[i + 1]
+    if (/^--?[a-z]/.test(arg) && next && !next.startsWith('-')) {
+      const key = arg.replace(/^-+/, '').replace(/[^a-z0-9]/g, '')
+      const value = next.replace(/[^a-z0-9]/g, '')
+      if (key && value) {
+        out.add(key + value)
+        out.add(key[0] + value)
+      }
+    }
+  })
+  return out
+}
+
+/**
+ * A running run that says nothing of its GPUs, found by its id in the command
+ * lines of the GPU processes: every telling word of the id must be there, a
+ * process goes to the run that names it most closely, and a run whose
+ * processes are on more than one machine stays unplaced. A match also says
+ * which machine the run is on.
+ */
+function byCommand(runs: Run[], hosts: HostState[]): Run[] {
+  const procs = hosts.flatMap(host =>
+    (host.gpus ?? []).flatMap(gpu =>
+      (gpu.cmds ?? []).map((cmd, i) => ({ host, gpu: gpu.index, pid: gpu.pids?.[i], words: commandWords(cmd) })),
+    ),
+  )
+  const want = runs.map(run => (run.status === 'running' && !run.gpus?.length && !run.slurm ? runWords(run) : []))
+  // Each process to the runs whose every word it holds, then to the closest of them.
+  const owner = procs.map(proc => {
+    const fits = want.map((words, i) => (words.length && words.every(word => proc.words.has(word)) ? i : -1)).filter(i => i >= 0)
+    const most = Math.max(0, ...fits.map(i => want[i]!.length))
+    const best = fits.filter(i => want[i]!.length === most)
+    return best.length === 1 ? best[0]! : -1
+  })
+  return runs.map((run, i) => {
+    const mine = procs.filter((_, p) => owner[p] === i)
+    const machines = new Set(mine.map(proc => proc.host.host))
+    if (mine.length === 0 || machines.size !== 1) return run
+    const host = mine[0]!.host
+    return { ...run, host: host.host, gpus: [...new Set(mine.map(proc => proc.gpu))].sort((a, b) => a - b) }
+  })
+}
+
+/** GPU numbers the short way: `2`, `0,3`, `0-3`. */
+export function gpuText(gpus: number[]): string {
+  const out: string[] = []
+  for (let i = 0; i < gpus.length; i++) {
+    let j = i
+    while (j + 1 < gpus.length && gpus[j + 1] === gpus[j]! + 1) j++
+    out.push(j > i + 1 ? `${gpus[i]}-${gpus[j]}` : j === i + 1 ? `${gpus[i]},${gpus[j]}` : `${gpus[i]}`)
+    i = j
+  }
+  return out.join(',')
 }

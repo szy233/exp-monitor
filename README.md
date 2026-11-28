@@ -7,20 +7,22 @@ asking Claude for a status every time:
 - **Tasks tab** — a strip of totals across all projects (running, queued, finished today, failed,
   lost), then one project open at a time: an overall progress ring, one "doing now" line written from
   the project's latest git commits or notes, its stages as a pipeline, and its running jobs as a
-  table, one line each with aligned columns: name, machine, progress bar, %, time left. Names drop
-  the notes people put in brackets and are cut in the middle when long, so `…_s1` and `…_s2` stay
-  apart. Other projects take one line each; closed or quiet ones fold away.
+  table, one line each with aligned columns: name, machine and GPU (`gpu7:2`), progress bar, %, time
+  left. In a narrow pane (under 50 cells, the usual width beside a chat) each job takes two lines
+  instead, the machine and GPU always shown. Names drop the notes people put in brackets and are cut
+  in the middle when long, so `…_s1` and `…_s2` stay apart. Other projects take one line each;
+  closed or quiet ones fold away.
 - **Resources tab** — every machine any of your projects uses, btop-style: its shortest name with CPU
   (measured from `/proc/stat`) and memory meters on the title line, then per GPU its load, memory and
-  who is using it. A **Slurm cluster** is drawn the same way: its
+  the job on it (or, for processes no job claims, the user). A **Slurm cluster** is drawn the same way: its
   GPUs are the ones your running jobs hold, each with its real load, memory, job and the time left
   before the job's limit; idle GPUs and jobs near their limit are flagged.
 - **A row above the prompt** with the session's project progress and a button that opens the pane.
 - **Notifications** when a job finishes or fails: once, whichever session sees it first, and only
   for jobs that ended in the last six hours.
-- **Instant start**: every session shares the last refresh, so a new session shows it at once, its
-  own project first and open, and refreshes in the background only when it is older than five
-  minutes.
+- **One refresh for all sessions**: sessions share the last refresh, so a new one shows it at once,
+  its own project first and open. Each minute every session reads the shared result; only when it
+  is older than the refresh period does one session, holding a lock, fetch for all of them.
 
 The pane's own text is in Chinese.
 
@@ -153,6 +155,12 @@ python3 ~/.exp_status/exp_status.py --project tta --id gate-s0 --slurm-job 12345
 ```
 
 A run with no step shows 进度未上报 ("progress not reported") and gets no time-left estimate.
+
+**Which GPU a job is on** comes from, in order: what its status file says (inside the training
+process the reporter records its pid and `CUDA_VISIBLE_DEVICES`; from outside, pass
+`--host <alias> --gpu <ids>`); its pid among the GPU processes `nvidia-smi` lists; its id found in
+those processes' command lines (`grid-A_lr3_s1` in `sweep.py --exp A --lr 3 --seed 1`), used only
+when every telling word matches and on one machine; and on a cluster, the GPU numbers Slurm gave it.
 
 ### 6. Check that it works
 

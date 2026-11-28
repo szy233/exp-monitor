@@ -81,7 +81,8 @@ export function stepper(
   const pad = Math.min(width / (2 * n), 44)
   const gap = n > 1 ? (width - 2 * pad) / (n - 1) : 0
   const xs = steps.map((_, i) => (n > 1 ? pad + i * gap : width / 2))
-  const room = n > 1 ? gap - 6 : width
+  // A label may not pass its neighbours' or the drawing's edge.
+  const roomAt = (x: number) => Math.max(20, Math.min(n > 1 ? gap - 6 : width, 2 * Math.min(x, width - x) - 4))
   const parts: string[] = []
   for (let i = 0; i + 1 < n; i++) {
     const isDone = steps[i]!.status === 'done' || steps[i]!.status === 'skipped'
@@ -125,7 +126,7 @@ export function stepper(
     }
     const color = step.isCurrent ? HUE.running : HUE.label
     parts.push(
-      `<text x="${x}" y="${h - 6}" text-anchor="middle" font-family="${FONT}" font-size="${size}" font-weight="${step.isCurrent ? 600 : 400}" fill="${color}">${esc(fit(step.title, size, room))}</text>`,
+      `<text x="${x}" y="${h - 6}" text-anchor="middle" font-family="${FONT}" font-size="${size}" font-weight="${step.isCurrent ? 600 : 400}" fill="${color}">${esc(fit(step.title, size, roomAt(x)))}</text>`,
     )
   })
   return svg(width, h, parts.join(''))
@@ -182,9 +183,12 @@ export function gpus(
 ) {
   const row = 18
   const size = 11
+  // Narrow: memory shows as its bar alone, leaving the words to the note.
+  const isCompact = width < 330
   const labelW = Math.min(80, Math.max(22, ...list.map(gpu => textWidth(gpu.label, size) + 8)))
   const longest = Math.max(0, ...list.map(gpu => textWidth(gpu.note, size)))
-  const textW = Math.min(width * 0.55, Math.max(96, 92 + longest))
+  const fixed = isCompact ? 40 : 92
+  const textW = Math.min(width * (isCompact ? 0.5 : 0.55), Math.max(isCompact ? 70 : 96, fixed + longest))
   const barsW = Math.max(40, width - labelW - textW - 8)
   const utilW = barsW * 0.5 - 3
   const memW = barsW * 0.5 - 3
@@ -202,7 +206,7 @@ export function gpus(
       gpu.util > 0 ? `<rect x="${labelW}" y="${cy - 3}" width="${Math.max(6, clamp(gpu.util / 100) * utilW).toFixed(1)}" height="6" rx="3" fill="${busy}"/>` : '',
       `<rect x="${labelW + utilW + 6}" y="${cy - 3}" width="${memW}" height="6" rx="3" fill="${HUE.track}"/>`,
       mem > 0.01 ? `<rect x="${labelW + utilW + 6}" y="${cy - 3}" width="${Math.max(6, mem * memW).toFixed(1)}" height="6" rx="3" fill="${memColor}"/>` : '',
-      `<text x="${width}" y="${cy}" text-anchor="end" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${ink}">${gpu.util}% · ${gb(gpu.memUsed)}/${gb(gpu.memTotal)}G · ${esc(fit(gpu.note, size, textW - 90))}</text>`,
+      `<text x="${width}" y="${cy}" text-anchor="end" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${ink}">${gpu.util}%${isCompact ? '' : ` · ${gb(gpu.memUsed)}/${gb(gpu.memTotal)}G`} · ${esc(fit(gpu.note, size, textW - fixed))}</text>`,
     )
   })
   return { source: svg(width, list.length * row, parts.join('')), height: list.length * row }

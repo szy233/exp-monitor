@@ -13,6 +13,9 @@ import {
   digestPrompt,
   estimate,
   eta,
+  gpuText,
+  machineOf,
+  placeGpus,
   hubScript,
   isLost,
   isStale,
@@ -116,15 +119,40 @@ function viewsOf(snap: Snapshot, opts: Options): ProjectView[] {
 const isSnapshot = (value: unknown): value is Snapshot =>
   typeof value === 'object' && value !== null && Array.isArray((value as Snapshot).runs) && typeof (value as Snapshot).fetchedAt === 'number'
 
-// Every session shares the last fetch: a new one draws it at once and only
-// fetches again when it is more than five minutes old.
-async function restore($: EngineInterface): Promise<number> {
+// Every session shares the last fetch under a key of this version's own, so a
+// session still on an older version never hands its data to a newer one.
+const SHARED = 'snapshot-v9'
+const LOCK = 'fetch-lock'
+// This copy of the module, to tell its own lock from another session's.
+const me = Math.random().toString(36).slice(2)
+
+// Draws the shared fetch when it is newer than this session's own; says how old the newest is.
+async function adopt($: EngineInterface): Promise<number> {
   const had = await read($, snapshot)
-  if (had.fetchedAt) return had.fetchedAt
-  const kept = await $.store.get('snapshot')
-  if (!isSnapshot(kept)) return 0
-  await update($, snapshot, (): Snapshot => ({ ...kept, digests: kept.digests ?? {}, isFetching: false }))
-  return kept.fetchedAt
+  const kept = await $.store.get(SHARED)
+  if (isSnapshot(kept) && kept.fetchedAt > had.fetchedAt) {
+    await update($, snapshot, (): Snapshot => ({ ...kept, digests: kept.digests ?? {}, isFetching: false }))
+    return kept.fetchedAt
+  }
+  return had.fetchedAt
+}
+
+/**
+ * One session fetches for all of them: every session adopts the shared fetch
+ * each minute, and only when it is older than `maxAge` does one of them, the
+ * one that takes the lock, fetch again. A lock older than three minutes is a
+ * session that went away.
+ */
+async function tick($: EngineInterface, opts: Options, maxAge: number) {
+  const at = await adopt($)
+  const now = Date.now() / 1000
+  if (now - at < maxAge || fetching) return
+  const { state } = await read($, setup)
+  if (state !== 'ready' && !isWatching) return
+  const lock = (await $.store.get(LOCK)) as { by: string; at: number } | undefined
+  if (lock && lock.by !== me && now - lock.at < 180) return
+  await $.store.set(LOCK, { by: me, at: now })
+  void refresh($, opts)
 }
 
 async function loadSetup($: EngineInterface, cwd: string): Promise<Setup> {
@@ -174,7 +202,7 @@ async function showUp($: EngineInterface, opts: Options, cwd: string) {
   void $.ui.open({ id: PANE, title: TITLE })
   const now = await loadSetup($, cwd)
   if (opts.autoInit && now.state === 'missing' && (await isProjectDir($, cwd))) await startInit($, cwd)
-  if (Date.now() / 1000 - (await restore($)) > 300) void refresh($, opts)
+  await tick($, opts, 300)
 }
 
 async function watchSetup($: EngineInterface, opts: Options) {
@@ -251,7 +279,8 @@ async function fetchAll($: EngineInterface, base: Options, isAgain = false, isAs
       parsed.notes,
       at,
     )
-    const shown = withJobs.runs.filter(run => dismissed[fileKey(run.where, run.file ?? run.id)] !== runMark(run))
+    const placed = placeGpus(withJobs.runs, merged.hosts)
+    const shown = placed.filter(run => dismissed[fileKey(run.where, run.file ?? run.id)] !== runMark(run))
     const plans = withJobs.plans.filter(plan => !plan.file || dismissed[fileKey(plan.where, plan.file)] !== `plan|${plan.updated}`)
     const { runs, history } = estimate(shown, ((await $.store.get('history')) ?? {}) as History, at)
     await $.store.set('history', history)
@@ -265,10 +294,12 @@ async function fetchAll($: EngineInterface, base: Options, isAgain = false, isAs
       isFetching: false,
       error: failure,
     }))
-    if (!failure) await $.store.set('snapshot', next)
+    if (!failure) await $.store.set(SHARED, next)
+    await release($)
     await announce($, runs)
     digesting ??= digestAll($, opts, parsed.notes).finally(() => (digesting = undefined))
   } catch (error) {
+    await release($)
     await update($, snapshot, snap => ({ ...snap, isFetching: false, error: String(error).slice(0, 200) }))
   }
 }
@@ -304,8 +335,13 @@ async function digestAll($: EngineInterface, opts: Options, notes: Notes[]) {
   }
   if (Object.keys(found).length) {
     const next = await update($, snapshot, snap => ({ ...snap, digests: { ...snap.digests, ...found } }))
-    await $.store.set('snapshot', next)
+    await $.store.set(SHARED, next)
   }
+}
+
+async function release($: EngineInterface) {
+  const lock = (await $.store.get(LOCK)) as { by: string } | undefined
+  if (lock?.by === me) await $.store.delete(LOCK)
 }
 
 // Archiving moves the files on their machines; the pane also remembers what
@@ -376,14 +412,14 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'exp-status', description: '以文字汇总当前实验进度' })
     await $.command.register({ name: 'exp-init', description: '让 cc 为本项目初始化实验监控（阶段设计、服务器检查）' })
     await loadSetup($, e.cwd)
-    await restore($)
-    $.clock.every(opts.intervalSec * 1000, () => void refresh($, opts))
-    // The project file is cheap to read: a minute after cc writes it the band
-    // has its project, with no wait for the next half-hourly fetch.
-    $.clock.every(60_000, () => void watchSetup($, opts))
+    await adopt($)
+    // Each minute, cheaply: the project file (a minute after cc writes it the
+    // band has its project) and the shared fetch, which one session renews
+    // for all of them once it is older than the refresh period.
+    $.clock.every(60_000, () => void watchSetup($, opts).then(() => tick($, opts, opts.intervalSec)))
     // A terminal draws from the start; the desktop app attaches a moment later.
     if (e.surface) await showUp($, opts, e.cwd)
-    else if (Date.now() / 1000 - (await read($, snapshot)).fetchedAt > 300) void refresh($, opts)
+    else await tick($, opts, 300)
 
     return next(e)
   })
@@ -489,7 +525,8 @@ export const register: Register = (on, options) => {
     const cols = Math.max(24, e.props.bodyColumns ?? 40)
     // A pixel is about a seventh of a cell in the app's panes.
     const px = Math.max(160, cols * 7)
-    const isNarrow = cols < 44
+    // Under 50 cells (the usual width beside a chat) rows stack instead of spreading.
+    const isNarrow = cols < 50
     const mine = here.config.project
     // The session's own project leads, open; the rest follow by activity.
     const all = [...viewsOf(snap, eff)].sort((a, b) => Number(b.project === mine) - Number(a.project === mine))
@@ -507,10 +544,33 @@ export const register: Register = (on, options) => {
     const gpuAll = snap.hosts.flatMap(host => host.gpus ?? [])
     const gpuBusy = gpuAll.filter(gpu => gpu.util >= 10).length
     const hub = snap.hosts.find(host => host.host === 'local')?.hostname ?? 'local'
-    // A run's place in a few letters: a cluster job's node, else the alias it was read through.
+    // A machine by the shortest of its names: `gpu7` over `lab-Super-Server-7`
+    // and `me@10.0.0.7`, `cluster` over `university_cluster_gpu`.
+    const nameOfHost = (host: HostState) =>
+      // On a tie the alias the person configured wins (the sort keeps order).
+      [host.host, ...(host.aliases ?? []), host.hostname, host.cluster?.name]
+        .filter((name): name is string => Boolean(name) && name !== 'local')
+        .map(name => name.replace(/^[^@]*@/, ''))
+        .sort((a, b) => a.length - b.length)[0] ?? host.host
+    // A run's place in a few letters, and its GPUs: `gpu7:2`, `gpu1:0-3`.
     const placeOf = (run: Run) => {
-      const place = run.slurm?.node ?? (run.host !== run.where ? run.host : run.where === 'local' ? hub : run.where)
-      return place.length > 10 ? `${place.slice(0, 9)}…` : place
+      const machine = run.slurm ? undefined : machineOf(run, snap.hosts)
+      const raw = run.slurm?.node ?? (machine ? nameOfHost(machine) : run.host !== run.where ? run.host : run.where === 'local' ? hub : run.where)
+      const place = raw.replace(/^[^@]*@/, '')
+      const gpus = run.gpus?.length ? `:${gpuText(run.gpus)}` : ''
+      const room = 12 - gpus.length
+      return `${place.length > room ? `${place.slice(0, Math.max(3, room - 1))}…` : place}${gpus}`
+    }
+    // The running runs on each GPU of each machine, by name.
+    const onGpu = new Map<string, string[]>()
+    for (const run of snap.runs) {
+      if (run.status !== 'running' || !run.gpus?.length || run.slurm) continue
+      const machine = machineOf(run, snap.hosts)
+      if (!machine) continue
+      for (const index of run.gpus) {
+        const key = `${machine.host}|${index}`
+        onGpu.set(key, [...(onGpu.get(key) ?? []), shortName(run.name)])
+      }
     }
     const dateOf = (sec: number) => {
       const d = new Date(sec * 1000)
@@ -521,7 +581,8 @@ export const register: Register = (on, options) => {
     const strip = (items: { n: number; label: string; color: string; theme: string }[], key: string) => {
       const shown = items.filter(item => item.n > 0)
       if (shown.length === 0) return null
-      const drawn = Svg ? pills(shown.map(item => ({ count: item.n, label: item.label, color: item.color }))) : undefined
+      // Narrow, counts read as one line of colored words that may wrap; wide, as pills.
+      const drawn = Svg && !isNarrow ? pills(shown.map(item => ({ count: item.n, label: item.label, color: item.color }))) : undefined
       // Wider than the pane, the strip scales down whole rather than losing its end.
       const scale = drawn ? Math.min(1, px / drawn.width) : 1
       return Svg && drawn ? (
@@ -533,11 +594,13 @@ export const register: Register = (on, options) => {
           height={Math.ceil(drawn.height * scale)}
         />
       ) : (
-        <Text key={key}>
+        <Text key={key} wrap="wrap">
           {shown.map((item, i) => (
             <Text>
-              {i > 0 ? '  ' : ''}
-              <Text color={item.theme}>{item.n}</Text>
+              {i > 0 ? <Text dimColor> · </Text> : ''}
+              <Text bold color={item.theme}>
+                {item.n}
+              </Text>
               <Text dimColor> {item.label}</Text>
             </Text>
           ))}
@@ -610,21 +673,48 @@ export const register: Register = (on, options) => {
             : run.started !== undefined
               ? `已 ${short(now - run.started)}`
               : ''
+      const hue = stale ? HUE.stale : HUE.running
+      const theme = stale ? 'warning' : 'suggestion'
+      if (isNarrow) {
+        // Narrow: the name and its % on top; where it runs, the bar and the time below.
+        return (
+          <Box key={`run-${runKey(run)}`} flexDirection="column">
+            <Box flexDirection="row" alignItems="center" gap={1}>
+              <Text color={theme}>●</Text>
+              <Box flexGrow={1} flexShrink={1}>
+                <Text wrap="truncate-middle">{shortName(run.name)}</Text>
+              </Box>
+              <Text bold>{hasSteps ? pct(ratio) : ''}</Text>
+            </Box>
+            <Box flexDirection="row" alignItems="center" gap={1} paddingLeft={2}>
+              <Box flexShrink={0}>
+                <Text dimColor>{placeOf(run)}</Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1}>
+                {hasSteps ? miniBar(ratio, hue, theme, Math.max(28, px - 150)) : <Text> </Text>}
+              </Box>
+              <Box flexShrink={0}>
+                <Text dimColor={!stale} color={stale ? 'warning' : undefined}>
+                  {time}
+                </Text>
+              </Box>
+            </Box>
+          </Box>
+        )
+      }
       return (
         <Box key={`run-${runKey(run)}`} flexDirection="row" alignItems="center" gap={1}>
-          <Text color={stale ? 'warning' : 'suggestion'}>●</Text>
+          <Text color={theme}>●</Text>
           <Box flexGrow={1} flexShrink={1}>
             <Text wrap="truncate-middle">{shortName(run.name)}</Text>
           </Box>
-          {!isNarrow && (
-            <Box width={10} flexShrink={0}>
-              <Text dimColor wrap="truncate">
-                {placeOf(run)}
-              </Text>
-            </Box>
-          )}
+          <Box width={12} flexShrink={0}>
+            <Text dimColor wrap="truncate">
+              {placeOf(run)}
+            </Text>
+          </Box>
           <Box width={7} flexShrink={0}>
-            {hasSteps ? miniBar(ratio, stale ? HUE.stale : HUE.running, stale ? 'warning' : 'suggestion') : <Text dimColor>{Svg ? '' : '      '}</Text>}
+            {hasSteps ? miniBar(ratio, hue, theme) : <Text dimColor>{Svg ? '' : '      '}</Text>}
           </Box>
           <Box width={4} flexShrink={0} justifyContent="flex-end">
             <Text bold>{hasSteps ? pct(ratio) : ''}</Text>
@@ -874,7 +964,25 @@ export const register: Register = (on, options) => {
         ...(cpu !== undefined ? [{ label: 'CPU', ratio: cpu }] : []),
         ...(mem !== undefined ? [{ label: 'MEM', ratio: mem }] : []),
       ]
-      const drawn = Svg && items.length ? meters(items) : undefined
+      const drawn = Svg && items.length ? meters(items, isNarrow ? 34 : 46) : undefined
+      const gauge =
+        Svg && drawn ? (
+          <Svg source={drawn.source} alt={items.map(item => `${item.label} ${pct(item.ratio)}`).join(' ')} width={drawn.width} height={drawn.height} />
+        ) : (
+          <Text dimColor>{items.map(item => `${item.label} ${pct(item.ratio)}`).join('  ')}</Text>
+        )
+      if (isNarrow) {
+        // Narrow: the name on its own line, the meters under it.
+        return (
+          <Box flexDirection="column">
+            <Text wrap="truncate">
+              <Text color={isOk ? 'success' : 'warning'}>●</Text> <Text bold>{name}</Text>
+              {alias && <Text dimColor> {alias}</Text>}
+            </Text>
+            {items.length > 0 && <Box paddingLeft={2}>{gauge}</Box>}
+          </Box>
+        )
+      }
       return (
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
           <Box flexShrink={1}>
@@ -883,22 +991,11 @@ export const register: Register = (on, options) => {
               {alias && <Text dimColor> {alias}</Text>}
             </Text>
           </Box>
-          {Svg && drawn ? (
-            <Svg source={drawn.source} alt={items.map(item => `${item.label} ${pct(item.ratio)}`).join(' ')} width={drawn.width} height={drawn.height} />
-          ) : (
-            <Text dimColor>{items.map(item => `${item.label} ${pct(item.ratio)}`).join('  ')}</Text>
-          )}
+          {gauge}
         </Box>
       )
     }
 
-    // A machine by the shortest of its names: `gpu7` over `lab-Super-Server-7`
-    // and `me@10.0.0.7`, `cluster` over `university_cluster_gpu`.
-    const nameOfHost = (host: HostState) =>
-      [host.cluster?.name, host.hostname, host.host, ...(host.aliases ?? [])]
-        .filter((name): name is string => Boolean(name) && name !== 'local')
-        .map(name => name.replace(/^[^@]*@/, ''))
-        .sort((a, b) => a.length - b.length)[0] ?? host.host
 
     // A Slurm cluster drawn as a machine: its GPUs are the ones the person's
     // running jobs hold, each with what it does and the time its job has left.
@@ -923,17 +1020,18 @@ export const register: Register = (on, options) => {
           cpuJobs.push({ name: job.name, note: limit, warn: isSoon })
           continue
         }
-        for (const gpu of usage) {
+        usage.forEach((gpu, i) => {
           const isIdle = gpu !== undefined && gpu.util < 5
+          const index = job.gpuIdx?.[i]
           rows.push({
-            label: job.node ?? '?',
+            label: `${job.node ?? '?'}${index !== undefined ? `:${index}` : ''}`,
             util: gpu?.util ?? 0,
             memUsed: gpu?.memUsed ?? 0,
             memTotal: gpu?.memTotal ?? 0,
             note: [job.name, limit, isIdle ? '空转' : '', gpu ? '' : '读不到'].filter(Boolean).join(' · '),
             warn: isSoon || isIdle,
           })
-        }
+        })
       }
       return (
         <Box key={`cluster-${host.host}`} flexDirection="column">
@@ -981,7 +1079,8 @@ export const register: Register = (on, options) => {
                       util: gpu.util,
                       memUsed: gpu.memUsed,
                       memTotal: gpu.memTotal,
-                      note: gpu.users.join(',') || '空闲',
+                      // The run on the card when the pane knows it, else who holds it.
+                      note: onGpu.get(`${host.host}|${gpu.index}`)?.join(',') ?? (gpu.users.join(',') || '空闲'),
                     })),
                   )}
               </Box>

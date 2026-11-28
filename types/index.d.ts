@@ -27,6 +27,11 @@ export type Run = {
   estFrom?: 'trend' | 'job' | 'average'
   /** The Slurm job behind the run, on a cluster. */
   slurm?: SlurmJob
+  /** The training process, and the GPUs as the job named them (`2`, `0,1`, or UUIDs). */
+  pid?: number
+  gpu?: string
+  /** The GPUs the run is on, numbered as on its machine, once the pane has found them. */
+  gpus?: number[]
 }
 
 /** One of the person's jobs on a Slurm cluster, as squeue or sacct tells it. */
@@ -50,6 +55,8 @@ export type SlurmJob = {
   exit?: string
   /** Each of a running job's GPUs as the job itself sees it: load in %, memory in MiB. */
   usage?: { util: number; memUsed: number; memTotal: number }[]
+  /** The node's GPU numbers Slurm gave the job (`IDX:` in `scontrol show job -d`). */
+  gpuIdx?: number[]
 }
 
 export type SlurmNode = {
@@ -95,6 +102,10 @@ export type Plan = {
 
 export type Gpu = {
   index: number
+  uuid?: string
+  /** The processes on it, as nvidia-smi lists them, with their command lines. */
+  pids?: number[]
+  cmds?: string[]
   name: string
   util: number
   memUsed: number

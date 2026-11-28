@@ -23,6 +23,8 @@ export function clusterScript(dir: string) {
     'echo @@JOBGPU; g=$(mktemp -d)',
     `for j in $(squeue -h -u "$USER" -t R -o %i 2>/dev/null); do (timeout 25 srun --jobid="$j" --overlap -N1 -n1 nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | sed "s/^/$j, /" > "$g/$j") & done`,
     'wait; cat "$g"/* 2>/dev/null; rm -rf "$g"',
+    // The node's own GPU numbers each running job holds: `IDX:0-2,5`.
+    `echo @@JOBIDX; for j in $(squeue -h -u "$USER" -t R -o %i 2>/dev/null); do echo "$j $(scontrol show job -d "$j" 2>/dev/null | grep -o 'IDX:[0-9,-]*' | head -n 1 | cut -c5-)"; done`,
     'true',
   ].join('\n')
 }
@@ -52,6 +54,18 @@ export function gpuCount(text: string | undefined): number {
     if (m) n += Number(m[1])
   }
   return n
+}
+
+/** GPU numbers written as Slurm and CUDA write them: `2`, `0,1`, `0-2,5`. */
+export function gpuList(text: string): number[] {
+  const out: number[] = []
+  for (const part of text.split(',')) {
+    const [a, b] = part.trim().split('-').map(Number)
+    if (!Number.isInteger(a)) continue
+    const end = Number.isInteger(b) ? b! : a!
+    for (let i = a!; i <= end && i - a! < 64; i++) out.push(i)
+  }
+  return out
 }
 
 export function parseSlurm(lines: string[]): ClusterState {
@@ -122,6 +136,10 @@ export function parseSlurm(lines: string[]): ClusterState {
       if (job && Number.isFinite(Number(util))) {
         job.usage = [...(job.usage ?? []), { util: Number(util), memUsed: Number(used) || 0, memTotal: Number(total) || 0 }]
       }
+    } else if (section === '@@JOBIDX') {
+      const [id, idx] = text.split(/\s+/)
+      const job = state.mine.find(one => one.id === id)
+      if (job && idx) job.gpuIdx = gpuList(idx)
     } else if (section === '@@RECENT') {
       const [id, name, jobState, elapsed, limit, nodes, partition, start, end, workdir, exit, tres] = text.split('|')
       if (!id || !/^\d+(_\d+)?$/.test(id)) continue
@@ -218,7 +236,7 @@ export function clusterRuns(
       const own = out.findIndex(run => byId(run) && run.where === where)
       const reported = own >= 0 ? own : out.findIndex(byId)
       if (reported >= 0) {
-        const kept = { ...out[reported]!, slurm: { ...job } }
+        const kept = { ...out[reported]!, slurm: { ...job }, gpus: job.gpuIdx ?? out[reported]!.gpus }
         // One job is one run: a sidecar's copy gives way to the job's own file.
         for (let i = out.length - 1; i >= 0; i--) if (i !== reported && byId(out[i]!)) out.splice(i, 1)
         out[out.findIndex(run => run.where === kept.where && run.id === kept.id && run.project === kept.project)] = kept
@@ -244,6 +262,7 @@ export function clusterRuns(
             : undefined,
         where,
         slurm: { ...job },
+        gpus: job.gpuIdx,
       })
     }
   }

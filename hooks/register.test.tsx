@@ -136,6 +136,11 @@ test('the open project shows its stages, its running run with a trend estimate, 
     // leaves 500 steps: about an hour and a half.
     expect((await ui.find({ type: 'Text', text: /^~1\.5h$/ }))?.text).toBe('~1.5h')
     expect((await ui.find({ type: 'Text', text: /^50%$/ }))?.text).toBe('50%')
+    if (surface !== 'terminal') {
+      // At this width the bar sits in its own column and fills it: no width of its own.
+      const bar = (await ui.findAll({ type: 'Svg' })).find(svg => svg.props.alt === '50%')
+      expect([bar?.props.width, bar?.props.height]).toEqual([undefined, 5])
+    }
     // The run read through two aliases of one machine is drawn once.
     expect((await ui.findAll({ type: 'Text', text: /^lr3e-4$/ })).length).toBe(1)
     // A run silent for 20 hours is lost, not running.

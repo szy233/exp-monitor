@@ -37,7 +37,7 @@ import {
   withFleet,
 } from './data'
 import { clusterRuns, slurmStatus } from './slurm'
-import { HUE, bar as svgBar, gpus as svgGpus, meters, pills, ring, stepper } from './svg'
+import { HUE, bar as svgBar, fillBar, gpus as svgGpus, meters, pills, ring, stepper } from './svg'
 
 export { span } from './data'
 
@@ -544,14 +544,17 @@ export const register: Register = (on, options) => {
     const gpuAll = snap.hosts.flatMap(host => host.gpus ?? [])
     const gpuBusy = gpuAll.filter(gpu => gpu.util >= 10).length
     const hub = snap.hosts.find(host => host.host === 'local')?.hostname ?? 'local'
-    // A machine by the shortest of its names: `gpu7` over `lab-Super-Server-7`
-    // and `me@10.0.0.7`, `cluster` over `university_cluster_gpu`.
-    const nameOfHost = (host: HostState) =>
-      // On a tie the alias the person configured wins (the sort keeps order).
-      [host.host, ...(host.aliases ?? []), host.hostname, host.cluster?.name]
+    // A machine by the name the person gave it: the first configured alias that
+    // is short and no address (`gpu7`, not `me@10.0.0.7`), else its shortest name.
+    const nameOfHost = (host: HostState) => {
+      const names = [host.host, ...(host.aliases ?? []), host.hostname, host.cluster?.name]
         .filter((name): name is string => Boolean(name) && name !== 'local')
         .map(name => name.replace(/^[^@]*@/, ''))
-        .sort((a, b) => a.length - b.length)[0] ?? host.host
+      const own = [host.host, ...(host.aliases ?? [])].find(
+        name => name !== 'local' && !name.includes('@') && name.length <= 10 && !/^\d+(\.\d+){3}$/.test(name),
+      )
+      return own ?? [...names].sort((a, b) => a.length - b.length)[0] ?? host.host
+    }
     // A run's place in a few letters, and its GPUs: `gpu7:2`, `gpu1:0-3`.
     const placeOf = (run: Run) => {
       const machine = run.slurm ? undefined : machineOf(run, snap.hosts)
@@ -686,14 +689,26 @@ export const register: Register = (on, options) => {
               </Box>
               <Text bold>{hasSteps ? pct(ratio) : ''}</Text>
             </Box>
+            {/* Three fixed columns, so every bar starts and ends at the same place. */}
             <Box flexDirection="row" alignItems="center" gap={1} paddingLeft={2}>
-              <Box flexShrink={0}>
-                <Text dimColor>{placeOf(run)}</Text>
+              <Box width={9} flexShrink={0}>
+                <Text dimColor wrap="truncate">
+                  {placeOf(run)}
+                </Text>
               </Box>
               <Box flexGrow={1} flexShrink={1}>
-                {hasSteps ? miniBar(ratio, hue, theme, Math.max(28, px - 150)) : <Text> </Text>}
+                {!hasSteps ? (
+                  <Text> </Text>
+                ) : Svg ? (
+                  <Svg source={fillBar(ratio, hue)} alt={pct(ratio)} height={5} />
+                ) : (
+                  <Text>
+                    <Text color={theme}>{lineBar(ratio, Math.max(4, cols - 22))[0]}</Text>
+                    <Text dimColor>{lineBar(ratio, Math.max(4, cols - 22))[1]}</Text>
+                  </Text>
+                )}
               </Box>
-              <Box flexShrink={0}>
+              <Box width={6} flexShrink={0} justifyContent="flex-end">
                 <Text dimColor={!stale} color={stale ? 'warning' : undefined}>
                   {time}
                 </Text>

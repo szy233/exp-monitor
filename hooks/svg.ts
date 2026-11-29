@@ -239,3 +239,19 @@ export function meters(items: { label: string; ratio: number }[], barW = 46) {
   const width = Math.ceil(x - gap)
   return { source: svg(width, h, parts.join('')), width, height: h }
 }
+
+/**
+ * A bar that fills whatever room it is given: drawn far wider than any pane
+ * and squeezed to its slot (an Svg with no width takes its own width up to
+ * the slot), so bars in one column start and end together.
+ */
+export function fillBar(ratio: number, color: string, h = 5) {
+  const w = 2000
+  const x = clamp(ratio) * w
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">` +
+    `<rect width="${w}" height="${h}" fill="${HUE.track}"/>` +
+    (x > 0 ? `<rect width="${x.toFixed(1)}" height="${h}" fill="${color}"/>` : '') +
+    '</svg>'
+  )
+}

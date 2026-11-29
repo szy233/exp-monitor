@@ -610,12 +610,16 @@ export function summary(snap: Snapshot, opts: Options, now: number): string {
   const views = projects(snap, opts)
   const live = views.reduce((n, view) => n + view.live.length, 0)
   const machine = new Map(snap.hosts.flatMap(host => [host.host, ...(host.aliases ?? [])].map(alias => [alias, host.hostname ?? host.host] as const)))
-  // A machine by its shortest name, as the pane shows it; on a tie, the configured alias.
+  // A machine by the name the person gave it, as the pane shows it.
   const shortest = (host: HostState) =>
+    [host.host, ...(host.aliases ?? [])].find(
+      name => name !== 'local' && !name.includes('@') && name.length <= 10 && !/^\d+(\.\d+){3}$/.test(name),
+    ) ??
     [host.host, ...(host.aliases ?? []), host.hostname]
       .filter((name): name is string => Boolean(name) && name !== 'local')
       .map(name => name.replace(/^[^@]*@/, ''))
-      .sort((a, b) => a.length - b.length)[0] ?? host.host
+      .sort((a, b) => a.length - b.length)[0] ??
+    host.host
   const hostOf = (run: Run) => {
     const found = run.slurm ? undefined : machineOf(run, snap.hosts)
     const place = run.slurm?.node ?? (found ? shortest(found) : run.host === run.where ? machine.get(run.where) ?? run.host : run.host)

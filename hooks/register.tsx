@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ClusterState, Digest, HostState, ProjectConfig, Run, RunStatus, Setup, Snapshot, View } from '../types'
+import type { ClusterState, Digest, Gpu, HostState, ProjectConfig, Run, RunStatus, Setup, Snapshot, View } from '../types'
 import {
   type Fleet,
   type History,
@@ -9,6 +9,7 @@ import {
   type Options,
   type ProjectView,
   archiveScript,
+  bytesText,
   clock,
   digestPrompt,
   estimate,
@@ -37,7 +38,7 @@ import {
   withFleet,
 } from './data'
 import { clusterRuns, slurmStatus } from './slurm'
-import { HUE, bar as svgBar, fillBar, gpus as svgGpus, meters, pills, ring, stepper } from './svg'
+import { HUE, OTHERS, OURS, OURS_OTHER, type Segment, bar as svgBar, fillBar, gpus as svgGpus, meters, pills, ring, stepper } from './svg'
 
 export { span } from './data'
 
@@ -106,6 +107,8 @@ function viewsOf(snap: Snapshot, opts: Options): ProjectView[] {
   const key = [
     snap.fetchedAt,
     snap.runs.length,
+    // Two fetches in one second differ at least in what their runs say.
+    snap.runs.map(run => `${run.status}${run.step ?? ''}`).join(','),
     snap.plans.length,
     Object.values(snap.digests)
       .map(one => one.sig)
@@ -121,7 +124,7 @@ const isSnapshot = (value: unknown): value is Snapshot =>
 
 // Every session shares the last fetch under a key of this version's own, so a
 // session still on an older version never hands its data to a newer one.
-const SHARED = 'snapshot-v9'
+const SHARED = 'snapshot-v10'
 const LOCK = 'fetch-lock'
 // This copy of the module, to tell its own lock from another session's.
 const me = Math.random().toString(36).slice(2)
@@ -235,6 +238,46 @@ function mergeHosts(hosts: HostState[], runs: Run[]): { hosts: HostState[]; runs
   return { hosts: kept, runs: runs.filter(run => !dropped.has(run.where)) }
 }
 
+/**
+ * Rented machines come and go. One the hub could not reach keeps the runs it
+ * showed last; one no longer running stays a day, marked gone, its running
+ * runs ended with it (the container is stopped), so they do not just vanish.
+ */
+function keepRentals(had: Snapshot, now: { hosts: HostState[]; runs: Run[] }, at: number): { hosts: HostState[]; runs: Run[] } {
+  const hosts = [...now.hosts]
+  const runs = [...now.runs]
+  const names = new Set(hosts.map(host => host.host))
+  for (const host of hosts) {
+    if (!host.rental) continue
+    const before = had.hosts.find(one => one.host === host.host)?.rental
+    host.rental.seen = host.isOk ? at : before?.seen ?? at
+    if (!host.isOk) runs.push(...had.runs.filter(run => run.where === host.host))
+  }
+  for (const gone of had.hosts) {
+    if (!gone.rental || names.has(gone.host) || at - gone.rental.seen > 86400) continue
+    hosts.push({ host: gone.host, hostname: gone.hostname, isOk: false, count: 0, rental: { ...gone.rental, isGone: true } })
+    runs.push(
+      ...had.runs
+        .filter(run => run.where === gone.host)
+        .map(run =>
+          run.status === 'running' || run.status === 'queued'
+            ? { ...run, status: 'killed' as const, note: '容器已停止', finished: run.finished ?? gone.rental!.seen, gpus: undefined }
+            : run,
+        ),
+    )
+  }
+  return { hosts, runs }
+}
+
+/** A registered download whose process the machine shows takes that process's speed. */
+function withRates(runs: Run[], hosts: HostState[]): Run[] {
+  return runs.map(run => {
+    if (run.kind !== 'download' || !run.pid || run.status !== 'running') return run
+    const found = machineOf(run, hosts)?.transfers?.find(one => one.pid === run.pid)
+    return found && found.rate > 0 ? { ...run, rate: found.rate } : run
+  })
+}
+
 // A refresh asked while one runs waits for that one instead of starting another.
 // A refresh the person asked for shows 同步中…; the timer and start-up ones
 // fetch quietly, so the pane redraws once, when the new data is in.
@@ -267,9 +310,9 @@ async function fetchAll($: EngineInterface, base: Options, isAgain = false, isAs
       const isMissing = [...wider.workers, ...wider.clusters].some(host => ![...opts.workers, ...opts.clusters].includes(host))
       if (isMissing && !isAgain) return await fetchAll($, base, true, isAsked)
     }
-    const merged = mergeHosts(parsed.hosts, parsed.runs)
-    const dismissed = ((await $.store.get('dismissed')) ?? {}) as Dismissed
     const at = Math.floor(Date.now() / 1000)
+    const merged = keepRentals(await read($, snapshot), mergeHosts(parsed.hosts, parsed.runs), at)
+    const dismissed = ((await $.store.get('dismissed')) ?? {}) as Dismissed
     // Cluster jobs join the runs: the scheduler's facts on the ones that
     // report, runs of their own for the ones that do not.
     const withJobs = clusterRuns(
@@ -279,7 +322,7 @@ async function fetchAll($: EngineInterface, base: Options, isAgain = false, isAs
       parsed.notes,
       at,
     )
-    const placed = placeGpus(withJobs.runs, merged.hosts)
+    const placed = withRates(placeGpus(withJobs.runs, merged.hosts), merged.hosts)
     const shown = placed.filter(run => dismissed[fileKey(run.where, run.file ?? run.id)] !== runMark(run))
     const plans = withJobs.plans.filter(plan => !plan.file || dismissed[fileKey(plan.where, plan.file)] !== `plan|${plan.updated}`)
     const { runs, history } = estimate(shown, ((await $.store.get('history')) ?? {}) as History, at)
@@ -293,6 +336,7 @@ async function fetchAll($: EngineInterface, base: Options, isAgain = false, isAs
       fetchedAt: at,
       isFetching: false,
       error: failure,
+      rentalNote: parsed.rentalNote,
     }))
     if (!failure) await $.store.set(SHARED, next)
     await release($)
@@ -352,9 +396,11 @@ async function archive($: EngineInterface, base: Options, runs: Run[], planOf?: 
   const files = runs.flatMap(run => (run.file ? [{ where: run.where, file: run.file }] : []))
   const plan = planOf?.plan
   if (plan?.file) files.push({ where: plan.where, file: plan.file })
-  // A job seen only through the scheduler has no file: clearing it only hides it.
-  const script = archiveScript(opts, files)
-  if (!script && runs.every(run => run.file)) return
+  // A job seen only through the scheduler has no file, and a rented machine is
+  // not one the hub can name: clearing either only hides it.
+  const rented = new Set((await read($, snapshot)).hosts.filter(host => host.rental).map(host => host.host))
+  const script = archiveScript(opts, files, rented)
+  if (!script && runs.every(run => run.file && !rented.has(run.where))) return
   if (script) {
     const ran = await $.process.run(onHub(opts), { stdin: script, timeoutMs: 60_000 })
     if (ran.exitCode !== 0) {
@@ -372,11 +418,12 @@ async function archive($: EngineInterface, base: Options, runs: Run[], planOf?: 
     plans: plan ? snap.plans.filter(one => one.project !== plan.project) : snap.plans,
   }))
   await update($, view, (one): View => ({ ...one, confirm: undefined, manage: planOf ? undefined : one.manage }))
-  const hidden = runs.filter(run => !run.file).length
+  const hidden = runs.filter(run => !run.file || rented.has(run.where)).length
+  const moved = files.filter(one => !rented.has(one.where)).length
   void $.ui.toast(
-    files.length
-      ? `已归档 ${files.length} 个状态文件（${opts.statusDir}/archive/ 下可找回）${hidden ? `，另隐藏 ${hidden} 个集群作业` : ''}`
-      : `已隐藏 ${hidden} 个集群作业`,
+    moved
+      ? `已归档 ${moved} 个状态文件（${opts.statusDir}/archive/ 下可找回）${hidden ? `，另隐藏 ${hidden} 个` : ''}`
+      : `已隐藏 ${hidden} 个`,
   )
 }
 
@@ -539,7 +586,8 @@ export const register: Register = (on, options) => {
       active[0]?.project
     const set = (change: (one: View) => View) => void update($, view, change)
     const toggleIn = (list: string[], id: string) => (list.includes(id) ? list.filter(one => one !== id) : [...list, id])
-    const down = snap.hosts.filter(host => !host.isOk)
+    const down = snap.hosts.filter(host => !host.isOk && !host.rental?.isGone)
+    const gone = snap.hosts.filter(host => host.rental?.isGone)
     const sum = totals(all, now)
     const gpuAll = snap.hosts.flatMap(host => host.gpus ?? [])
     const gpuBusy = gpuAll.filter(gpu => gpu.util >= 10).length
@@ -564,16 +612,85 @@ export const register: Register = (on, options) => {
       const room = 12 - gpus.length
       return `${place.length > room ? `${place.slice(0, Math.max(3, room - 1))}…` : place}${gpus}`
     }
-    // The running runs on each GPU of each machine, by name.
-    const onGpu = new Map<string, string[]>()
+    // The running runs on each GPU of each machine.
+    const runsOn = new Map<string, Run[]>()
     for (const run of snap.runs) {
       if (run.status !== 'running' || !run.gpus?.length || run.slurm) continue
       const machine = machineOf(run, snap.hosts)
       if (!machine) continue
       for (const index of run.gpus) {
         const key = `${machine.host}|${index}`
-        onGpu.set(key, [...(onGpu.get(key) ?? []), shortName(run.name)])
+        runsOn.set(key, [...(runsOn.get(key) ?? []), run])
       }
+    }
+    // Whose work is whose. The person's projects in blues, this session's the
+    // deepest, so a project's bars match its GPUs; every other user in a hue
+    // of their own, the same on every machine.
+    const order = [...new Set([mine, ...all.map(one => one.project).sort()].filter((one): one is string => Boolean(one)))]
+    const shade = (project?: string) => {
+      const i = project ? order.indexOf(project) : -1
+      return i >= 0 ? OURS[i % OURS.length]! : OURS_OTHER
+    }
+    const titleOf = (project: string) => shortName(all.find(one => one.project === project)?.title ?? project).slice(0, 10)
+    const isOurs = (host: HostState, user: string) => Boolean(user) && user === host.me
+    const others = [
+      ...new Set(
+        snap.hosts.flatMap(host =>
+          (host.gpus ?? []).flatMap(gpu => (gpu.owners?.length ? gpu.owners : gpu.users).filter(user => user && !isOurs(host, user))),
+        ),
+      ),
+    ].sort()
+    const userColor = new Map<string, string>()
+    const taken = new Set<number>()
+    for (const user of others) {
+      let i = [...user].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7) % OTHERS.length
+      for (let k = 0; k < OTHERS.length && taken.has(i); k++) i = (i + 1) % OTHERS.length
+      taken.add(i)
+      userColor.set(user, OTHERS[i]!)
+    }
+    // The colors the resource tab uses, for its legend.
+    const legend = new Map<string, { color: string; label: string; isOurs: boolean }>()
+    const mark = (key: string, color: string, label: string, ours: boolean) => {
+      if (!legend.has(key)) legend.set(key, { color, label, isOurs: ours })
+    }
+    const ourShare = (project: string | undefined, mem: number) => {
+      mark(`p:${project ?? '?'}`, shade(project), project ? titleOf(project) : '自己的其他进程', true)
+      return { key: `p:${project ?? '?'}`, color: shade(project), mem }
+    }
+    // A GPU's memory by holder: each of the person's processes by the project
+    // of its run, everyone else's by user.
+    const segsOf = (host: HostState, gpu: Gpu): Segment[] => {
+      const near = runsOn.get(`${host.host}|${gpu.index}`) ?? []
+      // A rented machine's container hides its processes: its runs are the ones on it.
+      const runs = near.length
+        ? near
+        : host.rental
+          ? snap.runs.filter(run => run.status === 'running' && !run.slurm && machineOf(run, snap.hosts) === host)
+          : []
+      const projectsNear = [...new Set(runs.map(run => run.project))]
+      const projectOf = (pid?: number) =>
+        runs.find(run => pid !== undefined && run.pid === pid)?.project ?? (projectsNear.length === 1 ? projectsNear[0] : undefined)
+      const by = new Map<string, { key: string; color: string; mem: number }>()
+      const add = (one: { key: string; color: string; mem: number }) => {
+        const had = by.get(one.key)
+        if (had) had.mem += one.mem
+        else by.set(one.key, { ...one })
+      }
+      let counted = 0
+      ;(gpu.pids ?? []).forEach((pid, i) => {
+        const user = gpu.owners?.[i] ?? (gpu.users.length === 1 ? gpu.users[0]! : '')
+        const mem = gpu.mems?.[i] ?? 0
+        counted += mem
+        if (isOurs(host, user)) add(ourShare(projectOf(pid), mem))
+        else if (user) {
+          const color = userColor.get(user) ?? OTHERS[0]!
+          mark(`u:${user}`, color, user, false)
+          add({ key: `u:${user}`, color, mem })
+        } else add({ key: '?', color: HUE.label, mem })
+      })
+      const rest = gpu.memUsed - counted
+      if (rest > 512 && (host.rental || (!gpu.pids?.length && runs.length))) add(ourShare(projectOf(), rest))
+      return [...by.values()].sort((a, b) => Number(b.key.startsWith('p:')) - Number(a.key.startsWith('p:')) || b.mem - a.mem)
     }
     const dateOf = (sec: number) => {
       const d = new Date(sec * 1000)
@@ -676,16 +793,18 @@ export const register: Register = (on, options) => {
             : run.started !== undefined
               ? `已 ${short(now - run.started)}`
               : ''
-      const hue = stale ? HUE.stale : HUE.running
+      const hue = stale ? HUE.stale : shade(run.project)
       const theme = stale ? 'warning' : 'suggestion'
+      const dot = stale ? 'warning' : hue
+      const label = `${run.kind === 'download' ? '↓ ' : ''}${shortName(run.name)}`
       if (isNarrow) {
         // Narrow: the name and its % on top; where it runs, the bar and the time below.
         return (
           <Box key={`run-${runKey(run)}`} flexDirection="column">
             <Box flexDirection="row" alignItems="center" gap={1}>
-              <Text color={theme}>●</Text>
+              <Text color={dot}>●</Text>
               <Box flexGrow={1} flexShrink={1}>
-                <Text wrap="truncate-middle">{shortName(run.name)}</Text>
+                <Text wrap="truncate-middle">{label}</Text>
               </Box>
               <Text bold>{hasSteps ? pct(ratio) : ''}</Text>
             </Box>
@@ -719,9 +838,9 @@ export const register: Register = (on, options) => {
       }
       return (
         <Box key={`run-${runKey(run)}`} flexDirection="row" alignItems="center" gap={1}>
-          <Text color={theme}>●</Text>
+          <Text color={dot}>●</Text>
           <Box flexGrow={1} flexShrink={1}>
-            <Text wrap="truncate-middle">{shortName(run.name)}</Text>
+            <Text wrap="truncate-middle">{label}</Text>
           </Box>
           <Box width={12} flexShrink={0}>
             <Text dimColor wrap="truncate">
@@ -757,13 +876,14 @@ export const register: Register = (on, options) => {
             ? `用时 ${short(took)}`
             : ''
       const why = run.note && (run.status === 'failed' || run.status === 'killed') ? shortName(run.note) : ''
+      const size = run.kind === 'download' && run.step !== undefined ? `${bytesText(run.step)}${run.total ? `/${bytesText(run.total)}` : ''}` : ''
       return (
         <Box key={`row-${runKey(run)}`} flexDirection="row" alignItems="center" gap={1}>
           <Text color={COLOR[kind]}>{ICON[kind]}</Text>
           <Box flexGrow={1} flexShrink={1}>
             <Text wrap="truncate">
               {shortName(run.name)}
-              <Text dimColor> {[stage, placeOf(run), when].filter(Boolean).join(' · ')}</Text>
+              <Text dimColor> {[stage, placeOf(run), size, when].filter(Boolean).join(' · ')}</Text>
               {why && <Text color="error"> {why}</Text>}
             </Text>
           </Box>
@@ -807,7 +927,7 @@ export const register: Register = (on, options) => {
         <Box key={`card-${one.project}`} flexDirection="column" gap={1}>
           <Box flexDirection="row" gap={1} alignItems="center">
             {Svg && one.stages.length > 0 && (
-              <Svg source={ring(one.ratio, 28, HUE.accent)} alt={`总进度 ${pct(one.ratio)}`} width={28} height={28} />
+              <Svg source={ring(one.ratio, 28, shade(one.project))} alt={`总进度 ${pct(one.ratio)}`} width={28} height={28} />
             )}
             <Box flexDirection="column" flexGrow={1} flexShrink={1}>
               <Text bold wrap="truncate">
@@ -906,9 +1026,9 @@ export const register: Register = (on, options) => {
       return (
         <Box key={`row-${one.project}`} flexDirection="row" alignItems="center" gap={1}>
           {Svg ? (
-            <Svg source={ring(one.ratio, 14, one.live.length ? HUE.accent : HUE.label, false)} alt={pct(one.ratio)} width={14} height={14} />
+            <Svg source={ring(one.ratio, 14, one.live.length ? shade(one.project) : HUE.label, false)} alt={pct(one.ratio)} width={14} height={14} />
           ) : (
-            <Text color={one.live.length ? 'suggestion' : 'subtle'}>{one.live.length ? '●' : '○'}</Text>
+            <Text color={one.live.length ? shade(one.project) : 'subtle'}>{one.live.length ? '●' : '○'}</Text>
           )}
           <Box flexGrow={1} flexShrink={1}>
             <Button key={`open-${one.project}`} plain onPress={() => set(v => ({ ...v, open: one.project, manage: undefined, confirm: undefined }))}>
@@ -919,6 +1039,39 @@ export const register: Register = (on, options) => {
         </Box>
       )
     }
+
+    // Downloads and copies the machines show that no project registered.
+    const loose = snap.hosts.flatMap(host =>
+      (host.transfers ?? [])
+        .filter(one => !snap.runs.some(run => run.kind === 'download' && run.pid === one.pid && machineOf(run, snap.hosts) === host))
+        .map(one => ({ host, one })),
+    )
+    const transfers = loose.length > 0 && (
+      <Box flexDirection="column">
+        <Text dimColor>下载 {loose.length}</Text>
+        {loose.map(({ host, one }) => (
+          <Box key={`dl-${host.host}-${one.pid}`} flexDirection="row" alignItems="center" gap={1}>
+            <Text color="suggestion">↓</Text>
+            <Box flexGrow={1} flexShrink={1}>
+              <Text wrap="truncate-middle">
+                {one.name}
+                <Text dimColor> {[bytesText(one.bytes), one.elapsed ? `已 ${short(one.elapsed)}` : ''].filter(Boolean).join(' · ')}</Text>
+              </Text>
+            </Box>
+            <Box width={9} flexShrink={0}>
+              <Text dimColor wrap="truncate">
+                {nameOfHost(host)}
+              </Text>
+            </Box>
+            <Box width={7} flexShrink={0} justifyContent="flex-end">
+              <Text dimColor={one.rate > 0} color={one.rate > 0 ? undefined : 'warning'}>
+                {`${bytesText(one.rate)}/s`}
+              </Text>
+            </Box>
+          </Box>
+        ))}
+      </Box>
+    )
 
     const tasks = (
       <Box flexDirection="column" gap={1}>
@@ -932,6 +1085,7 @@ export const register: Register = (on, options) => {
           ],
           'totals',
         )}
+        {transfers}
         {snap.fetchedAt > 0 && all.length === 0 && <Text dimColor>还没有实验上报状态。</Text>}
         {active.map(one => (one.project === open ? card(one) : row(one)))}
         {idle.length > 0 && (
@@ -947,89 +1101,104 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
-    // One way of drawing GPUs, for a machine's own and a cluster's jobs' alike.
-    type GpuRow = { label: string; util: number; memUsed: number; memTotal: number; note: string; warn?: boolean }
+    // One way of drawing GPUs, for a machine's own and a cluster's jobs' alike:
+    // colors say whose, so no names are written beside the bars.
+    type GpuRow = { label: string; util: number; memUsed: number; memTotal: number; segs?: Segment[]; note?: string; warn?: boolean }
     const gpuRows = (rows: GpuRow[]) => {
       const drawn = Svg ? svgGpus(rows, px) : undefined
+      const whose = (one: GpuRow) => (one.segs ?? []).map(seg => [...legend.values()].find(item => item.color === seg.color)?.label ?? '').filter(Boolean)
       return Svg && drawn ? (
         <Svg
           source={drawn.source}
-          alt={rows.map(one => `${one.label} ${one.util}% ${gb(one.memUsed)}/${gb(one.memTotal)} ${one.note}`).join('；')}
+          alt={rows.map(one => [one.label, `${one.util}%`, `${gb(one.memUsed)}/${gb(one.memTotal)}`, ...whose(one), one.note].filter(Boolean).join(' ')).join('；')}
           width={px}
           height={drawn.height}
         />
       ) : (
-        rows.map(one => (
-          <Text wrap="truncate">
-            <Text dimColor>{one.label} </Text>
-            <Text color={one.util >= 60 ? 'suggestion' : 'subtle'}>{lineBar(one.util / 100, 8)[0]}</Text>
-            <Text dimColor>{lineBar(one.util / 100, 8)[1]}</Text> {one.util}%
-            <Text dimColor={!one.warn} color={one.warn ? 'warning' : undefined}>
-              {' '}
-              {gb(one.memUsed)}/{gb(one.memTotal)} · {one.note}
+        rows.map(one => {
+          const lead = [...(one.segs ?? [])].sort((a, b) => b.mem - a.mem)[0]?.color
+          return (
+            <Text wrap="truncate">
+              <Text dimColor>{one.label} </Text>
+              <Text color={lead ?? (one.util >= 60 ? 'suggestion' : 'subtle')}>{lineBar(one.util / 100, 8)[0]}</Text>
+              <Text dimColor>{lineBar(one.util / 100, 8)[1]}</Text> {one.util}%
+              <Text dimColor={!one.warn} color={one.warn ? 'warning' : undefined}>
+                {' '}
+                {gb(one.memUsed)}/{gb(one.memTotal)}
+              </Text>
+              {(one.segs ?? []).map(seg => (
+                <Text color={seg.color}> ■</Text>
+              ))}
+              {one.note && <Text dimColor={!one.warn} color={one.warn ? 'warning' : undefined}> {one.note}</Text>}
             </Text>
-          </Text>
-        ))
+          )
+        })
       )
     }
 
-    // A machine's title line, btop-style: its name, and CPU and memory as meters.
-    const machineHead = (name: string, alias: string, isOk: boolean, cpu?: number, mem?: number) => {
+    // A machine's title line, btop-style: its name, CPU and memory as meters,
+    // and under them the network, in and out.
+    const machineHead = (name: string, alias: string, isOk: boolean, cpu?: number, mem?: number, net?: HostState['net']) => {
       const items = [
         ...(cpu !== undefined ? [{ label: 'CPU', ratio: cpu }] : []),
         ...(mem !== undefined ? [{ label: 'MEM', ratio: mem }] : []),
       ]
-      const drawn = Svg && items.length ? meters(items, isNarrow ? 34 : 46) : undefined
-      const gauge =
-        Svg && drawn ? (
-          <Svg source={drawn.source} alt={items.map(item => `${item.label} ${pct(item.ratio)}`).join(' ')} width={drawn.width} height={drawn.height} />
+      // Against the link's speed, or a gigabit where the machine does not say.
+      const netItems = net
+        ? [{ label: 'NET', ratio: (Math.max(net.rx, net.tx) * 8) / ((net.speed ?? 1000) * 1e6), text: `↓${bytesText(net.rx)}/s ↑${bytesText(net.tx)}/s` }]
+        : []
+      const barW = isNarrow ? 34 : 46
+      const gaugeOf = (list: { label: string; ratio: number; text?: string }[]) => {
+        if (list.length === 0) return null
+        const drawn = Svg ? meters(list, barW) : undefined
+        return Svg && drawn ? (
+          <Svg source={drawn.source} alt={list.map(item => `${item.label} ${item.text ?? pct(item.ratio)}`).join(' ')} width={drawn.width} height={drawn.height} />
         ) : (
-          <Text dimColor>{items.map(item => `${item.label} ${pct(item.ratio)}`).join('  ')}</Text>
+          <Text dimColor>{list.map(item => `${item.label} ${item.text ?? pct(item.ratio)}`).join('  ')}</Text>
         )
+      }
+      const title = (
+        <Text wrap="truncate">
+          <Text color={isOk ? 'success' : 'warning'}>●</Text> <Text bold>{name}</Text>
+          {alias && <Text dimColor> {alias}</Text>}
+        </Text>
+      )
       if (isNarrow) {
         // Narrow: the name on its own line, the meters under it.
         return (
           <Box flexDirection="column">
-            <Text wrap="truncate">
-              <Text color={isOk ? 'success' : 'warning'}>●</Text> <Text bold>{name}</Text>
-              {alias && <Text dimColor> {alias}</Text>}
-            </Text>
-            {items.length > 0 && <Box paddingLeft={2}>{gauge}</Box>}
+            {title}
+            {items.length > 0 && <Box paddingLeft={2}>{gaugeOf(items)}</Box>}
+            {netItems.length > 0 && <Box paddingLeft={2}>{gaugeOf(netItems)}</Box>}
           </Box>
         )
       }
       return (
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-          <Box flexShrink={1}>
-            <Text wrap="truncate">
-              <Text color={isOk ? 'success' : 'warning'}>●</Text> <Text bold>{name}</Text>
-              {alias && <Text dimColor> {alias}</Text>}
-            </Text>
+        <Box flexDirection="column">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Box flexShrink={1}>{title}</Box>
+            {gaugeOf(items)}
           </Box>
-          {gauge}
+          {netItems.length > 0 && (
+            <Box flexDirection="row" justifyContent="flex-end">
+              {gaugeOf(netItems)}
+            </Box>
+          )}
         </Box>
       )
     }
 
-
     // A Slurm cluster drawn as a machine: its GPUs are the ones the person's
-    // running jobs hold, each with what it does and the time its job has left.
-    const clusterCard = (host: HostState, c: ClusterState) => {
-      const gpuTotal = c.nodes.reduce((n, node) => n + node.gpus, 0)
-      const gpuUsed = c.nodes.reduce((n, node) => n + node.gpusUsed, 0)
-      const cpus = c.nodes.reduce((n, node) => n + node.cpus, 0)
-      const cpusUsed = c.nodes.reduce((n, node) => n + node.cpusUsed, 0)
-      const memAll = c.nodes.reduce((n, node) => n + node.memTotal, 0)
-      const memUsed = c.nodes.reduce((n, node) => n + node.memAlloc, 0)
+    // running jobs hold, each in its project's color with the time its job has left.
+    const clusterParts = (host: HostState, c: ClusterState) => {
       const running = c.mine.filter(job => slurmStatus(job.state) === 'running')
-      const pending = c.mine.filter(job => slurmStatus(job.state) === 'queued')
-      const mineGpus = running.reduce((n, job) => n + job.gpus, 0)
       const rows: GpuRow[] = []
       const cpuJobs: { name: string; note: string; warn: boolean }[] = []
       for (const job of running) {
         const left = job.limit !== undefined ? job.limit - job.elapsed - (now - snap.fetchedAt) : undefined
         const isSoon = left !== undefined && left < 12 * 3600
         const limit = left === undefined ? '无时限' : `剩 ${short(Math.max(0, left))}`
+        const project = snap.runs.find(run => run.slurm?.id === job.id)?.project
         const usage = job.usage?.length ? job.usage : Array.from({ length: job.gpus }, () => undefined)
         if (usage.length === 0) {
           cpuJobs.push({ name: job.name, note: limit, warn: isSoon })
@@ -1043,11 +1212,25 @@ export const register: Register = (on, options) => {
             util: gpu?.util ?? 0,
             memUsed: gpu?.memUsed ?? 0,
             memTotal: gpu?.memTotal ?? 0,
-            note: [job.name, limit, isIdle ? '空转' : '', gpu ? '' : '读不到'].filter(Boolean).join(' · '),
+            segs: [ourShare(project, gpu?.memUsed ?? 0)],
+            // A job of no project keeps its name; a project's says it by color.
+            note: [project ? '' : job.name, limit, isIdle ? '空转' : '', gpu ? '' : '读不到'].filter(Boolean).join(' · '),
             warn: isSoon || isIdle,
           })
         })
       }
+      return { rows, cpuJobs, running }
+    }
+    const clusterCard = (host: HostState, c: ClusterState) => {
+      const gpuTotal = c.nodes.reduce((n, node) => n + node.gpus, 0)
+      const gpuUsed = c.nodes.reduce((n, node) => n + node.gpusUsed, 0)
+      const cpus = c.nodes.reduce((n, node) => n + node.cpus, 0)
+      const cpusUsed = c.nodes.reduce((n, node) => n + node.cpusUsed, 0)
+      const memAll = c.nodes.reduce((n, node) => n + node.memTotal, 0)
+      const memUsed = c.nodes.reduce((n, node) => n + node.memAlloc, 0)
+      const pending = c.mine.filter(job => slurmStatus(job.state) === 'queued')
+      const { rows, cpuJobs, running } = partsOf.get(host.host) as ReturnType<typeof clusterParts>
+      const mineGpus = running.reduce((n, job) => n + job.gpus, 0)
       return (
         <Box key={`cluster-${host.host}`} flexDirection="column">
           {machineHead(nameOfHost(host), 'Slurm', true, cpus ? cpusUsed / cpus : undefined, memAll ? memUsed / memAll : undefined)}
@@ -1066,46 +1249,85 @@ export const register: Register = (on, options) => {
       )
     }
 
+    // Every machine's GPU rows first, so the legend knows every color in use.
+    const shown = snap.hosts.filter(host => host.isOk)
+    const partsOf = new Map<string, ReturnType<typeof clusterParts> | GpuRow[]>()
+    for (const host of shown) {
+      partsOf.set(
+        host.host,
+        host.cluster
+          ? clusterParts(host, host.cluster)
+          : (host.gpus ?? []).map(gpu => ({
+              label: String(gpu.index),
+              util: gpu.util,
+              memUsed: gpu.memUsed,
+              memTotal: gpu.memTotal,
+              segs: segsOf(host, gpu),
+            })),
+      )
+    }
+    const providerName = (provider: string) => (provider === 'openbayes' ? 'OpenBayes' : provider === 'rented' ? '租赁' : provider)
+    const rentalText = (host: HostState) => {
+      const r = host.rental
+      if (!r) return ''
+      return [providerName(r.provider), r.label, r.since ? `已开 ${short(Math.max(0, now - r.since))}` : ''].filter(Boolean).join(' · ')
+    }
+    // Why a machine could not be read, in the words that say what to do.
+    const whyDown = (host: HostState) =>
+      host.rental && /Permission denied/i.test(host.error ?? '') ? '中枢的公钥还没加到这台租赁机（或平台的 SSH 设置）' : host.error
+
     const resources = (
       <Box flexDirection="column" gap={1}>
         {strip(
           [
             { n: gpuBusy, label: `卡在忙 · 共 ${gpuAll.length}`, color: HUE.running, theme: 'suggestion' },
-            { n: snap.hosts.length - down.length, label: '台在线', color: HUE.done, theme: 'success' },
+            { n: shown.length, label: '台在线', color: HUE.done, theme: 'success' },
             { n: down.length, label: '台连不上', color: HUE.stale, theme: 'warning' },
           ],
           'machines',
         )}
+        {legend.size > 0 && (
+          <Text wrap="wrap">
+            {[...legend.values()]
+              .sort((a, b) => Number(b.isOurs) - Number(a.isOurs))
+              .map((item, i) => (
+                <Text>
+                  {i > 0 ? '  ' : ''}
+                  <Text color={item.color}>■</Text>
+                  {/* A no-break space: a chip never wraps away from its name. */}
+                  <Text dimColor>{`\u00a0${item.label}`}</Text>
+                </Text>
+              ))}
+          </Text>
+        )}
         {snap.hosts.length === 0 && <Text dimColor>还没有机器信息，按 ⟳ 同步。</Text>}
-        {snap.hosts
-          .filter(host => host.isOk)
-          .map(host => {
-            if (host.cluster) return clusterCard(host, host.cluster)
-            const list = host.gpus ?? []
-            const cpu = host.cpuPct !== undefined ? host.cpuPct / 100 : host.load !== undefined && host.cpus ? host.load / host.cpus : undefined
-            const mem = host.memTotal && host.memAvail !== undefined ? 1 - host.memAvail / host.memTotal : undefined
-            return (
-              <Box key={`host-${host.host}`} flexDirection="column">
-                {machineHead(nameOfHost(host), '', true, cpu, mem)}
-                {list.length > 0 &&
-                  gpuRows(
-                    list.map(gpu => ({
-                      label: String(gpu.index),
-                      util: gpu.util,
-                      memUsed: gpu.memUsed,
-                      memTotal: gpu.memTotal,
-                      // The run on the card when the pane knows it, else who holds it.
-                      note: onGpu.get(`${host.host}|${gpu.index}`)?.join(',') ?? (gpu.users.join(',') || '空闲'),
-                    })),
-                  )}
-              </Box>
-            )
-          })}
+        {shown.map(host => {
+          if (host.cluster) return clusterCard(host, host.cluster)
+          const rows = partsOf.get(host.host) as GpuRow[]
+          const cpu = host.cpuPct !== undefined ? host.cpuPct / 100 : host.load !== undefined && host.cpus ? host.load / host.cpus : undefined
+          const mem = host.memTotal && host.memAvail !== undefined ? 1 - host.memAvail / host.memTotal : undefined
+          return (
+            <Box key={`host-${host.host}`} flexDirection="column">
+              {machineHead(nameOfHost(host), rentalText(host), true, cpu, mem, host.net)}
+              {rows.length > 0 && gpuRows(rows)}
+            </Box>
+          )
+        })}
         {down.map(host => (
           <Text key={`down-${host.host}`} color="warning" wrap="truncate">
-            ● {host.host} 连不上<Text dimColor> {host.error}</Text>
+            ● {host.host} 连不上<Text dimColor> {whyDown(host)}</Text>
           </Text>
         ))}
+        {gone.map(host => (
+          <Text key={`gone-${host.host}`} dimColor wrap="truncate">
+            ○ {host.host} 已停止 · {short(Math.max(0, now - host.rental!.seen))}前{host.rental!.label ? ` · ${host.rental!.label}` : ''}
+          </Text>
+        ))}
+        {snap.rentalNote && (
+          <Text color="warning" wrap="truncate">
+            租赁机：<Text dimColor>{snap.rentalNote}</Text>
+          </Text>
+        )}
       </Box>
     )
 

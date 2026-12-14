@@ -1,6 +1,6 @@
 {
   "name": "exp-monitor",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "常驻面板：按项目和阶段以进度条展示多台远程服务器上正在运行的实验",
   "author": {
     "name": "szy233"
@@ -76,6 +76,12 @@
       "title": "项目所在目录",
       "description": "逗号分隔，中枢上在这些目录下找 .claude/exp-monitor.json 来读项目记录",
       "default": "~/research/*,~/*"
+    },
+    "rentals": {
+      "type": "string",
+      "title": "租赁机发现脚本",
+      "description": "中枢上的脚本，每次刷新时列出正在运行的租赁机（如 OpenBayes）及其当前 ssh；off 关闭",
+      "default": "~/.exp_status/rentals.sh"
     }
   }
 }

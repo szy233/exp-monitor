@@ -11,12 +11,18 @@ asking Claude for a status every time:
   left. In a narrow pane (under 50 cells, the usual width beside a chat) each job takes two lines
   instead, the machine and GPU always shown. Names drop the notes people put in brackets and are cut
   in the middle when long, so `…_s1` and `…_s2` stay apart. Other projects take one line each;
-  closed or quiet ones fold away.
+  closed or quiet ones fold away. Above them, your **downloads** on every machine (wget, curl,
+  aria2c, `hf download`, `snapshot_download`, modelscope, git clone, rsync, scp), found on their own,
+  each with its size so far and its speed.
 - **Resources tab** — every machine any of your projects uses, btop-style: its shortest name with CPU
-  (measured from `/proc/stat`) and memory meters on the title line, then per GPU its load, memory and
-  the job on it (or, for processes no job claims, the user). A **Slurm cluster** is drawn the same way: its
-  GPUs are the ones your running jobs hold, each with its real load, memory, job and the time left
-  before the job's limit; idle GPUs and jobs near their limit are flagged.
+  (measured from `/proc/stat`) and memory meters, its network in and out, then per GPU its load and
+  its memory split by who holds it, **in colors instead of names**: your own jobs in shades of blue,
+  one shade per project (the session's own project darkest), everyone else in a color of their own,
+  with a legend on top. A **Slurm cluster** is drawn the same way: its GPUs are the ones your running
+  jobs hold, each with its real load, memory and the time left before the job's limit; idle GPUs and
+  jobs near their limit are flagged.
+- **Rented machines** (OpenBayes, or any machine whose ssh changes at each start): found anew at
+  every refresh and drawn like the rest, kept a day after they stop.
 - **A row above the prompt** with the session's project progress and a button that opens the pane.
 - **Notifications** when a job finishes or fails: once, whichever session sees it first, and only
   for jobs that ended in the last six hours.
@@ -156,13 +162,50 @@ python3 ~/.exp_status/exp_status.py --project tta --id gate-s0 --slurm-job 12345
 
 A run with no step shows 进度未上报 ("progress not reported") and gets no time-left estimate.
 
+**A download** gets a progress bar and a time left once registered with its total size in bytes;
+the pane measures the folder at each refresh and ends the run when the process is gone (done if the
+bytes all arrived, failed if not):
+
+```bash
+hf download Qwen/Qwen2.5-7B --local-dir /data/qwen7b > /tmp/dl.log 2>&1 &
+python3 ~/.exp_status/exp_status.py --project tta --id dl-qwen7b --download /data/qwen7b --total 15.2e9 --pid $!
+```
+
 **Which GPU a job is on** comes from, in order: what its status file says (inside the training
 process the reporter records its pid and `CUDA_VISIBLE_DEVICES`; from outside, pass
 `--host <alias> --gpu <ids>`); its pid among the GPU processes `nvidia-smi` lists; its id found in
 those processes' command lines (`grid-A_lr3_s1` in `sweep.py --exp A --lr 3 --seed 1`), used only
 when every telling word matches and on one machine; and on a cluster, the GPU numbers Slurm gave it.
 
-### 6. Check that it works
+### 6. Rented machines (optional)
+
+A rented container's ssh port, and sometimes its GPUs, change at every start, so it is not a
+worker. At each refresh the hub runs `~/.exp_status/rentals.sh`, which prints the machines rented
+now, one line each:
+
+```
+<alias> <user@host> <port> [proxy=<host:port>] provider=<name> [since=<epoch>] [gpu=<name>]
+```
+
+- **OpenBayes**: copy `helper/rentals/rentals.sh` and `openbayes.cjs` to the hub's `~/.exp_status/`.
+  They ask OpenBayes for your running workspaces through the
+  openbayes-user skill's own client and login (Node 18+), so install that
+  skill on the hub and log the hub in once: `sh ~/.exp_status/rentals.sh login`, approve the page it
+  prints, then `sh ~/.exp_status/rentals.sh login <code>`. Add the hub's public key in OpenBayes's
+  SSH settings. A hub that reaches the internet only through a proxy names it in
+  `~/.exp_status/rentals.env` as `HTTPS_PROXY=http://host:port`; the ssh goes through it too.
+- **Anywhere else**: name the machine by hand after each start,
+  `python3 ~/.exp_status/exp_status.py --rental vast1 --ssh "ssh root@1.2.3.4 -p 40022"`
+  (`--ssh none` once it is gone), or write your own `rentals.sh` for your provider.
+
+Inside a container, keep status files where a restart leaves them: copy `exp_status.py` to
+`/output/.exp_status/` (or any folder that persists, with `EXP_STATUS_DIR`). Once
+`/output/.exp_status` exists the reporter writes there by itself, and the pane reads it. The
+container's processes are hidden from `nvidia-smi`, so its GPU memory is drawn in the color of the
+project whose run is on it. When a machine is no longer listed it shows as stopped for a day and its
+running jobs end as 容器已停止 ("container stopped").
+
+### 7. Check that it works
 
 - Run `/exp` to open the pane and refresh now, or `/exp-status` for a text summary in the chat.
 - The Resources tab should list every worker with its GPUs. A server shown as unreachable fails the
@@ -210,6 +253,7 @@ when every telling word matches and on one machine; and on a cluster, the GPU nu
 | `autoInit` | `true` | ask Claude to initialize a project the first time the pane opens in it |
 | `digests` | `true` | write the "doing now / next" lines with `haiku` when a project's records change |
 | `projectRoots` | `~/research/*,~/*` | where the hub looks for initialized projects to read their records |
+| `rentals` | `~/.exp_status/rentals.sh` | script on the hub that lists the rented machines running now; `off` to skip |
 
 ## Updating and uninstalling
 
@@ -227,8 +271,11 @@ Every refresh, the plugin sends one shell script to the hub (over ssh, or locall
 empty). The hub reads every worker and cluster in parallel — each `~/.exp_status/*.json`, load,
 memory and `nvidia-smi`; on a cluster, `sinfo`, `squeue`, `sacct` and, through
 `srun --overlap`, each running job's GPUs — plus the machines and the latest git commits or notes of
-each project whose `.claude/exp-monitor.json` lies under `projectRoots`. Aliases that reach the same
-machine are read once. Nothing is installed on the workers beyond the reporter file.
+each project whose `.claude/exp-monitor.json` lies under `projectRoots`. Each worker is also sampled
+for a second, for its network counters and the I/O of your download processes. While those run, the
+hub asks `rentals.sh` for the rented machines and reads each the same way (also from
+`/output/.exp_status`). Aliases that reach the same machine are read once. Nothing is installed on
+the workers beyond the reporter file.
 
 ## License
 

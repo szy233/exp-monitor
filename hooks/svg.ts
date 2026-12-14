@@ -13,6 +13,19 @@ export const HUE = {
   label: '#8b8b8b',
 }
 
+/**
+ * Who holds what. The person's own work is blue, one depth per project, so a
+ * project's bars in the task tab match its GPUs; the first (the session's own
+ * project) deepest, the next one light, so neighbours stand apart. Everyone
+ * else gets a hue of their own, never blue, red or green, which the pane keeps
+ * for running, failed and done.
+ */
+export const OURS = ['#1d4ed8', '#7fb2f7', '#3b82f6', '#1e3a8a', '#a9cdfb', '#2f6fe0']
+/** The person's own process that no run of theirs accounts for. */
+export const OURS_OTHER = '#5c8fd6'
+// Twelve hues away from the blues: a lab's dozen users each get their own.
+export const OTHERS = ['#f08c2e', '#a970e8', '#e0609e', '#1fa99a', '#c9a227', '#8a6b4e', '#6b7fa3', '#c26a6a', '#5a9e4b', '#a3b52a', '#8c2d3c', '#4e4e4e']
+
 const FONT = `-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif`
 const clamp = (ratio: number) => Math.min(1, Math.max(0, ratio))
 const esc = (text: string) =>
@@ -171,42 +184,58 @@ export function pills(items: { count: number; label: string; color: string }[], 
   return { source: svg(width, h, parts.join('')), width, height: h }
 }
 
+/** A share of a GPU's memory: whose (the color) and how many MiB. */
+export type Segment = { color: string; mem: number }
+
 /**
  * GPUs, a row each: a label (a machine's GPU index, or a cluster job's node),
- * a load bar, a memory bar and, at the right, load, memory in GB and a note
- * (who holds it; for a cluster job its name and time left), amber when
- * `warn` is set.
+ * a load bar in the color of who uses it most, a memory bar split by who holds
+ * it, and at the right load, memory in GB and a note (for a cluster job the
+ * time it has left), amber when `warn` is set.
  */
 export function gpus(
-  list: { label: string; util: number; memUsed: number; memTotal: number; note: string; warn?: boolean }[],
+  list: { label: string; util: number; memUsed: number; memTotal: number; segs?: Segment[]; note?: string; warn?: boolean }[],
   width: number,
 ) {
   const row = 18
   const size = 11
-  // Narrow: memory shows as its bar alone, leaving the words to the note.
-  const isCompact = width < 330
+  const gb = (mib: number) => (mib / 1024 >= 10 ? Math.round(mib / 1024) : Math.round(mib / 102.4) / 10)
+  const textOf = (gpu: (typeof list)[number]) =>
+    [`${gpu.util}%`, `${gb(gpu.memUsed)}/${gb(gpu.memTotal)}G`, gpu.note].filter(Boolean).join(' · ')
   const labelW = Math.min(80, Math.max(22, ...list.map(gpu => textWidth(gpu.label, size) + 8)))
-  const longest = Math.max(0, ...list.map(gpu => textWidth(gpu.note, size)))
-  const fixed = isCompact ? 40 : 92
-  const textW = Math.min(width * (isCompact ? 0.5 : 0.55), Math.max(isCompact ? 70 : 96, fixed + longest))
-  const barsW = Math.max(40, width - labelW - textW - 8)
-  const utilW = barsW * 0.5 - 3
-  const memW = barsW * 0.5 - 3
+  // The words take what they need, up to half the row; the bars the rest.
+  const textW = Math.min(width * 0.5, Math.max(64, ...list.map(gpu => textWidth(textOf(gpu), size) + 8)))
+  const barsW = Math.max(40, width - labelW - textW)
+  const utilW = barsW * 0.38 - 3
+  const memW = barsW * 0.62 - 3
   const parts: string[] = []
   list.forEach((gpu, i) => {
     const cy = i * row + row / 2
-    const busy = gpu.util >= 60 ? HUE.running : gpu.util >= 10 ? '#7aa7f0' : HUE.label
-    const mem = gpu.memTotal ? gpu.memUsed / gpu.memTotal : 0
-    const memColor = mem >= 0.9 ? HUE.stale : HUE.done
-    const gb = (mib: number) => (mib / 1024 >= 10 ? Math.round(mib / 1024) : Math.round(mib / 102.4) / 10)
+    const top = cy - 3
+    const segs = (gpu.segs ?? []).filter(seg => seg.mem > 0)
+    const lead = [...segs].sort((a, b) => b.mem - a.mem)[0]?.color
+    const busy = lead ?? (gpu.util >= 60 ? HUE.running : gpu.util >= 10 ? '#7aa7f0' : HUE.label)
     const ink = gpu.warn ? HUE.stale : HUE.label
+    const memX = labelW + utilW + 6
     parts.push(
       `<text x="0" y="${cy}" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${HUE.label}">${esc(fit(gpu.label, size, labelW - 4))}</text>`,
-      `<rect x="${labelW}" y="${cy - 3}" width="${utilW}" height="6" rx="3" fill="${HUE.track}"/>`,
-      gpu.util > 0 ? `<rect x="${labelW}" y="${cy - 3}" width="${Math.max(6, clamp(gpu.util / 100) * utilW).toFixed(1)}" height="6" rx="3" fill="${busy}"/>` : '',
-      `<rect x="${labelW + utilW + 6}" y="${cy - 3}" width="${memW}" height="6" rx="3" fill="${HUE.track}"/>`,
-      mem > 0.01 ? `<rect x="${labelW + utilW + 6}" y="${cy - 3}" width="${Math.max(6, mem * memW).toFixed(1)}" height="6" rx="3" fill="${memColor}"/>` : '',
-      `<text x="${width}" y="${cy}" text-anchor="end" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${ink}">${gpu.util}%${isCompact ? '' : ` · ${gb(gpu.memUsed)}/${gb(gpu.memTotal)}G`} · ${esc(fit(gpu.note, size, textW - fixed))}</text>`,
+      `<rect x="${labelW}" y="${top}" width="${utilW}" height="6" rx="3" fill="${HUE.track}"/>`,
+      gpu.util > 0 ? `<rect x="${labelW}" y="${top}" width="${Math.max(6, clamp(gpu.util / 100) * utilW).toFixed(1)}" height="6" rx="3" fill="${busy}"/>` : '',
+      `<rect x="${memX}" y="${top}" width="${memW}" height="6" rx="3" fill="${HUE.track}"/>`,
+    )
+    // Memory: each holder's share side by side, a hairline apart; without
+    // holders, the whole of it in one color.
+    const shares = segs.length ? segs : gpu.memUsed > 0 ? [{ color: gpu.memTotal && gpu.memUsed / gpu.memTotal >= 0.9 ? HUE.stale : HUE.label, mem: gpu.memUsed }] : []
+    let x = memX
+    for (const seg of shares) {
+      const w = gpu.memTotal ? clamp(seg.mem / gpu.memTotal) * memW : 0
+      const drawn = Math.min(Math.max(w, 3), memX + memW - x)
+      if (drawn <= 0.5) continue
+      parts.push(`<rect x="${x.toFixed(1)}" y="${top}" width="${Math.max(1, drawn - 1).toFixed(1)}" height="6" rx="1" fill="${seg.color}"/>`)
+      x += drawn
+    }
+    parts.push(
+      `<text x="${width}" y="${cy}" text-anchor="end" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${ink}">${esc(fit(textOf(gpu), size, textW - 4))}</text>`,
     )
   })
   return { source: svg(width, list.length * row, parts.join('')), height: list.length * row }
@@ -216,7 +245,7 @@ export function gpus(
  * Meters side by side, btop-style: a gray label, a short bar and the
  * percentage. A bar turns amber from 80% and red from 95%.
  */
-export function meters(items: { label: string; ratio: number }[], barW = 46) {
+export function meters(items: { label: string; ratio: number; text?: string }[], barW = 46) {
   const size = 11
   const h = 14
   const gap = 12
@@ -227,14 +256,14 @@ export function meters(items: { label: string; ratio: number }[], barW = 46) {
     const fill = ratio >= 0.95 ? HUE.failed : ratio >= 0.8 ? HUE.stale : HUE.running
     // Latin capitals run wider than the half-em textWidth allows for.
     const labelW = [...item.label].length * size * 0.72 + 5
-    const value = `${Math.round(ratio * 100)}%`
+    const value = item.text ?? `${Math.round(ratio * 100)}%`
     parts.push(
       `<text x="${x}" y="${h / 2}" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${HUE.label}">${esc(item.label)}</text>`,
       `<rect x="${x + labelW}" y="${h / 2 - 3}" width="${barW}" height="6" rx="3" fill="${HUE.track}"/>`,
       ratio > 0 ? `<rect x="${x + labelW}" y="${h / 2 - 3}" width="${Math.max(6, ratio * barW).toFixed(1)}" height="6" rx="3" fill="${fill}"/>` : '',
       `<text x="${x + labelW + barW + 4}" y="${h / 2}" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${HUE.label}">${value}</text>`,
     )
-    x += labelW + barW + 4 + textWidth('100%', size) + gap
+    x += labelW + barW + 4 + Math.max(textWidth('100%', size), textWidth(value, size)) + gap
   }
   const width = Math.ceil(x - gap)
   return { source: svg(width, h, parts.join('')), width, height: h }

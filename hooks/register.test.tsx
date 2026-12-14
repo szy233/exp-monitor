@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Run } from '../types'
-import { estimate, eta, parse, placeGpus, readOptions, span, windowSteps, projects } from './data'
+import { bytesText, estimate, eta, hubScript, parse, placeGpus, readOptions, span, transferOf, windowSteps, projects } from './data'
 import { clusterRuns, gpuCount, parseSlurm, projectOfDir, slurmSeconds } from './slurm'
 
 const PANE = {
@@ -48,11 +48,14 @@ const STDOUT = [
   `@@FILE ${DIR}/old.plan.json`,
   line({ kind: 'plan', project: 'old', title: '旧项目', status: 'done', updated: now - 30 * 86400, stages: [{ id: 'a', title: 'A', status: 'done' }] }),
   '@@SYS hub 64 32.5 257000 160000',
+  '@@ME me',
+  '@@NET 1000 2000 12001000 2500000 1000',
   '@@GPU',
   '0, GPU-a, NVIDIA A100 80GB PCIe, 100, 9022, 81920',
   '1, GPU-b, NVIDIA A100 80GB PCIe, 0, 4, 81920',
   '@@APPS',
-  'GPU-a,9000,alice',
+  'GPU-a,9000,me,111,python notebook.py',
+  'GPU-b,4,alice,222,python serve.py',
   '@@HOST gpu1',
   `@@FILE ${DIR}/tta--g1.json`,
   line({ id: 'g1', project: 'tta', stage: 'gate', name: 'lr3e-4', status: 'running', step: 500, total: 1000, started: now - 1000, updated: now - 10, metrics: { loss: 0.3412 } }),
@@ -172,8 +175,12 @@ test('the server tab shows each machine once with its GPUs', { options: WORKERS 
   await ui.press({ key: 'tab-srv' })
   // box17, reached as gpu1 and gpu1b, is one machine, named by its shortest name.
   expect((await ui.findAll({ type: 'Text', text: /^● gpu1/ })).map(one => one.text)).toEqual(['● gpu1'])
+  // Colors say whose: the person's own process no run accounts for, and alice's.
   const alts = (await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)
-  expect(alts).toContain('0 100% 9G/80G alice；1 0% 0G/80G 空闲')
+  expect(alts).toContain('0 100% 9G/80G 自己的其他进程；1 0% 0G/80G alice')
+  expect((await ui.find({ type: 'Text', text: /■/ }))?.text).toBe('■\u00a0自己的其他进程  ■\u00a0alice')
+  // The network under the meters: 12 MB in and 2.5 MB out over the second.
+  expect(alts).toContain('NET ↓12M/s ↑2.5M/s')
   expect((await ui.find({ type: 'Text', text: /gpu2 连不上/ }))?.text).toContain('Connection refused')
   await ui.press({ key: 'tab-exp' })
   await ui.unmount()
@@ -276,7 +283,20 @@ test('nineteen stages fold to the finished count, the current one and what follo
 test('the hub output parses machines, GPUs and project records', () => {
   const parsed = parse(STDOUT)
   expect(parsed.hosts.map(host => host.hostname)).toEqual(['hub', 'box17', 'box17', undefined])
-  expect(parsed.hosts[0]!.gpus![0]).toEqual({ index: 0, uuid: 'GPU-a', pids: [], name: 'A100 80GB PCIe', util: 100, memUsed: 9022, memTotal: 81920, users: ['alice'] })
+  expect(parsed.hosts[0]!.gpus![0]).toEqual({
+    index: 0,
+    uuid: 'GPU-a',
+    pids: [111],
+    cmds: ['python notebook.py'],
+    mems: [9000],
+    owners: ['me'],
+    name: 'A100 80GB PCIe',
+    util: 100,
+    memUsed: 9022,
+    memTotal: 81920,
+    users: ['me'],
+  })
+  expect([parsed.hosts[0]!.me, parsed.hosts[0]!.net]).toEqual(['me', { rx: 12000000, tx: 2498000, speed: 1000 }])
   expect(parsed.notes).toEqual([{ project: 'tta', root: '/home/me/research/tta', sig: 'abc123', text: '11-21 GATE-A: receipt; P1 met on seeds 1-3' }])
   expect(parsed.runs.find(one => one.id === 's1')!.file).toBe(`${DIR}/tta--s1.json`)
 })
@@ -483,11 +503,12 @@ test('a cluster is drawn like a machine: its jobs as runs, its GPUs with their l
     expect((await ui.find({ type: 'Text', text: /已分配/ }))?.text).toBe('GPU 3/16 已分配 · 你 3 · 空闲 13 · 排队 2（你 1 · Priority）')
     if (surface === 'desktop') {
       const alts = (await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)
-      expect(alts).toContain('gpu1:3 97% 10G/80G c1 · 剩 ~2d；gpu1:0 0% 14G/80G ev_x · 剩 ~23h · 空转；gpu1:1 3% 0G/80G ev_x · 剩 ~23h · 空转')
+      // Each job's GPUs in its project's color: no names, only the time left.
+      expect(alts).toContain('gpu1:3 97% 10G/80G TTA 崩塌机理 剩 ~2d；gpu1:0 0% 14G/80G TTA 崩塌机理 剩 ~23h · 空转；gpu1:1 3% 0G/80G TTA 崩塌机理 剩 ~23h · 空转')
       // The title line's meters: CPU and memory allocated across the cluster.
       expect(alts).toContain('CPU 19% MEM 0%')
     } else {
-      expect((await ui.find({ type: 'Text', text: /c1 · 剩/ }))?.text).toContain('97%')
+      expect((await ui.find({ type: 'Text', text: /剩 ~2d/ }))?.text).toContain('97%')
       expect((await ui.findAll({ type: 'Text', text: /^CPU/ })).map(one => one.text)).toContain('CPU 19%  MEM 0%')
     }
     await ui.press({ key: 'tab-exp' })
@@ -535,7 +556,7 @@ test('a new session draws the last fetch at once and leads with its own project'
   const fetched: string[] = []
   const stored = world(on, { stdin: text => fetched.push(text) })
   // Another session fetched a minute ago: its snapshot is shared.
-  stored.set('snapshot-v9', {
+  stored.set('snapshot-v10', {
     runs: [{ id: 'o1', project: 'other', stage: 'a', name: 'other-run', host: 'h', where: 'h', status: 'running', step: 1, total: 9, updated: now - 60 }],
     plans: [
       { project: 'tta', title: 'TTA 崩塌机理', stages: [{ id: 'probe', title: '入口探针', status: 'done' }], status: 'done', updated: 1, where: 'local' },
@@ -573,6 +594,7 @@ test('a run is placed on its GPUs: by its pid in nvidia-smi, or by the GPUs it n
     `@@FILE ${DIR}/tta--b.json`,
     line({ id: 'b', project: 'tta', stage: 'gate', name: 'by-flag', status: 'running', step: 1, total: 9, updated: now, host: 'gpu7', gpu: '0,1' }),
     '@@SYS hub 64 1 1000 900',
+    '@@ME alice',
     '@@GPU',
     '0, GPU-a, NVIDIA A100, 90, 9000, 81920',
     '1, GPU-b, NVIDIA A100, 95, 9000, 81920',
@@ -593,10 +615,10 @@ test('a run is placed on its GPUs: by its pid in nvidia-smi, or by the GPUs it n
   expect((await ui.find({ type: 'Text', text: /^hub:1$/ }))?.text).toBe('hub:1')
   expect((await ui.find({ type: 'Text', text: /^gpu7:0,1$/ }))?.text).toBe('gpu7:0,1')
   await ui.press({ key: 'tab-srv' })
-  // On the resources tab the GPU shows the run on it, not only the user.
+  // On the resources tab each GPU is in the color of the project whose run holds it.
   const alts = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt))
-  expect(alts.some(alt => alt.includes('1 95% 9G/80G by-pid'))).toBe(true)
-  expect(alts.some(alt => alt.includes('0 99% 9G/80G by-flag；1 99% 9G/80G by-flag'))).toBe(true)
+  expect(alts.some(alt => alt.includes('1 95% 9G/80G TTA'))).toBe(true)
+  expect(alts.some(alt => alt.includes('0 99% 9G/80G TTA；1 99% 9G/80G TTA'))).toBe(true)
   await ui.unmount()
 })
 
@@ -647,6 +669,111 @@ test('sessions share one fetch: a fresh shared one is adopted, a stale one is re
   await $.command.run(status(''))
   expect(fetched.filter(text => text.includes('@@HUB')).length).toBeGreaterThanOrEqual(1)
   // The fetch is shared under this version's key, and the lock is let go.
-  expect((stored.get('snapshot-v9') as { fetchedAt: number }).fetchedAt).toBeGreaterThan(0)
+  expect((stored.get('snapshot-v10') as { fetchedAt: number }).fetchedAt).toBeGreaterThan(0)
   expect(stored.get('fetch-lock')).toBeUndefined()
+})
+
+test('downloads are found among the processes, and a registered one is measured on disk', () => {
+  // The program itself must fetch: a shell or `timeout` around it is not a second download.
+  expect(transferOf(9, 0, 0, 0, 'bash -c cd /x; timeout 600 git clone -q https://github.com/a/b')).toBeUndefined()
+  expect(transferOf(9, 0, 0, 0, 'timeout 600 git clone -q https://github.com/a/open-instruct')).toBeUndefined()
+  const name = (cmd: string) => transferOf(9, 60, 0, 5e6, cmd)?.name
+  expect(name('git clone -q https://github.com/allenai/open-instruct.git')).toBe('open-instruct')
+  expect(name('curl -sL -o m/model-1.safetensors https://www.modelscope.cn/api/v1/models/x/repo?FilePath=model-00001.safetensors')).toBe('model-1.safetensors')
+  expect(name('curl -sL https://www.modelscope.cn/api/v1/models/x/repo?Revision=master&FilePath=model-00001.safetensors')).toBe('model-00001.safetensors')
+  expect(name('wget -c https://host/files/ckpt%20v2.tar')).toBe('ckpt v2.tar')
+  expect(name('/home/me/.venv/bin/hf download Qwen/Qwen2.5-7B --local-dir /data/q')).toBe('Qwen/Qwen2.5-7B')
+  expect(name("/home/me/.venv/bin/python -c from huggingface_hub import snapshot_download; snapshot_download('nvidia/Labs-3B', revision='0d5')")).toBe('nvidia/Labs-3B')
+  expect(name('rsync -a gpu7:/data/imagenet/ /data/imagenet/')).toBe('imagenet')
+  // A container whose ps counts from a boot long gone: the age is unknown, not 130 years.
+  expect(transferOf(9, 4121708512, 10, 20, 'wget https://h/a.bin')!.elapsed).toBe(0)
+  expect(bytesText(820_000)).toBe('820K')
+  expect(bytesText(3_400_000_000)).toBe('3.4G')
+
+  const out = [
+    '@@HOST gpu7',
+    `@@FILE ${DIR}/tta--dl.json`,
+    line({ id: 'dl', project: 'tta', stage: 'data', name: 'imagenet', kind: 'download', path: '/data/imagenet', status: 'running', total: 1e9, step: 0, pid: 31, updated: now - 7200 }),
+    `@@FILE ${DIR}/tta--dl2.json`,
+    line({ id: 'dl2', project: 'tta', stage: 'data', name: 'coco', kind: 'download', path: '/data/coco', status: 'running', total: 1e9, pid: 32 }),
+    `@@SIZE ${now} 1 ${DIR}/tta--dl.json 400000000`,
+    `@@SIZE ${now} 0 ${DIR}/tta--dl2.json 300000000`,
+    '@@DL 31 600 1000 2001000 wget -c https://host/imagenet.tar',
+    '@@SYS box7 64 1 1000 900',
+  ].join('\n')
+  const parsed = parse(out)
+  const of = (id: string) => parsed.runs.find(run => run.id === id)!
+  // Its step is the folder's size, read just now.
+  expect([of('dl').step, of('dl').updated, of('dl').status]).toEqual([4e8, now, 'running'])
+  // Its process gone with the bytes short: failed, and says why.
+  expect([of('dl2').status, of('dl2').note]).toEqual(['failed', '下载进程已退出，未下完'])
+  expect(parsed.hosts[0]!.transfers).toEqual([{ pid: 31, tool: 'wget', name: 'imagenet.tar', elapsed: 600, bytes: 2001000, rate: 2000000 }])
+})
+
+test('the downloads a project did not register show above the projects, with their speed', { options: WORKERS }, async ($, on) => {
+  const stdout = STDOUT.replace('@@HOST gpu1\n', '@@HOST gpu1\n@@DL 77 1200 0 12000000 /usr/bin/hf download Qwen/Qwen2.5-7B --local-dir /d\n')
+  world(on, { stdout })
+  await $.session.start({ cwd: '/home/me/research/tta', surface: 'desktop', isInteractive: true })
+  await $.command.run(status(''))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^下载/ }))?.text).toBe('下载 1')
+  expect((await ui.find({ type: 'Text', text: /^Qwen/ }))?.text).toBe('Qwen/Qwen2.5-7B 12M · 已 <30m')
+  expect((await ui.find({ type: 'Text', text: /M\/s$/ }))?.text).toBe('12M/s')
+  await ui.unmount()
+})
+
+// A rented machine as the hub reads it: found by the person's script, reached through a proxy.
+const RENTED = [
+  '@@HOST ob-train',
+  `@@RENT root@ssh.example.com 40022 proxy=127.0.0.1:3128 provider=openbayes since=${now - 3 * 3600} gpu=RTX_5090`,
+  '@@FILE /output/.exp_status/tta--r1.json',
+  line({ id: 'r1', project: 'tta', stage: 'gate', name: 'rented-run', status: 'running', step: 10, total: 100, started: now - 600, updated: now - 30 }),
+  '@@SYS ws-main 16 1 40000 39000',
+  '@@ME root',
+  '@@GPU',
+  '0, GPU-r, NVIDIA GeForce RTX 5090, 80, 20000, 32607',
+  '@@APPS',
+].join('\n')
+
+test('the hub script asks the rentals script for the machines rented now, and reaches each its own way', () => {
+  const script = hubScript(readOptions({ workers: 'local', clusters: '', statusDir: '~/.exp_status' }))
+  expect(script).toContain('[ -x ~/.exp_status/rentals.sh ] && timeout 40 ~/.exp_status/rentals.sh')
+  expect(script).toContain('cat ~/.exp_status/rentals/*.txt')
+  expect(script).toContain('-o "ProxyCommand=nc -X connect -x $px %h %p"')
+  expect(script).toContain('StrictHostKeyChecking=no')
+  // Status files on a rented machine are read from /output too, which survives a restart.
+  expect(script).toContain('for d in ~/.exp_status /output/.exp_status;')
+  expect(hubScript(readOptions({ workers: 'local', rentals: 'off' }))).not.toContain('rentals.sh')
+  const parsed = parse(`${RENTED}\n@@RENTNOTE OpenBayes 未在中枢登录\n@@HUB\n`)
+  expect(parsed.hosts[0]!.rental).toEqual({ provider: 'openbayes', label: 'RTX 5090', since: now - 3 * 3600, seen: 0, target: 'root@ssh.example.com', port: 40022 })
+  expect(parsed.rentalNote).toBe('OpenBayes 未在中枢登录')
+})
+
+test('a rented machine shows as one of the machines, and once stopped stays a day with its runs ended', { options: WORKERS }, async ($, on) => {
+  const extra: { stdout?: string } = { stdout: STDOUT.replace('@@HUB', `${RENTED}\n@@HUB`) }
+  world(on, extra)
+  await $.session.start({ cwd: '/home/me/research/tta', surface: 'desktop', isInteractive: true })
+  await $.command.run(status(''))
+  let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Its run is placed on it, by the alias the script gave it.
+  expect((await ui.find({ type: 'Text', text: /^rented-run$/ }))?.text).toBe('rented-run')
+  expect((await ui.find({ type: 'Text', text: /^ob-train$/ }))?.text).toBe('ob-train')
+  await ui.press({ key: 'tab-srv' })
+  expect((await ui.find({ type: 'Text', text: /^● ob-train/ }))?.text).toBe('● ob-train OpenBayes · RTX 5090 · 已开 ~3h')
+  // The container hides its processes: its memory is the project's whose run is on it.
+  const alts = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt))
+  expect(alts).toContain('0 80% 20G/32G TTA 崩塌机理')
+  await ui.unmount()
+
+  // The workspace stopped: the script names it no more.
+  extra.stdout = STDOUT
+  await $.command.run(status(''))
+  ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-exp' })
+  await ui.press({ key: 'detail-tta' })
+  expect((await ui.find({ type: 'Text', text: /^rented-run/ }))?.text).toContain('容器已停止')
+  await ui.press({ key: 'tab-srv' })
+  expect((await ui.find({ type: 'Text', text: /已停止/ }))?.text).toContain('○ ob-train 已停止')
+  expect(await ui.find({ type: 'Text', text: /ob-train 连不上/ })).toBeUndefined()
+  await ui.unmount()
 })

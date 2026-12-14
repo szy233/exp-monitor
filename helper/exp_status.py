@@ -25,6 +25,17 @@ Shell / CLI (e.g. for non-Python jobs):
     python exp_status.py --clear smoke-1
     python exp_status.py --project tta --plan plan.json     # or --current gate to move on
 
+A download, registered once: the pane measures the folder at each refresh and
+ends it when the process is gone (done if all the bytes arrived, else failed):
+
+    wget -c -P /data/imagenet https://host/imagenet.tar & \
+      python exp_status.py --project tta --id dl-imagenet --download /data/imagenet --total 147e9 --pid $!
+
+A rented machine whose ssh changes with each start, named by hand on the hub
+(machines a rentals.sh script finds need no line; `--ssh none` removes one):
+
+    python exp_status.py --rental ob-train --ssh "ssh root@ssh.openbayes.com -p40022" [--proxy 127.0.0.1:3128]
+
 Every run carries `project` (default: $EXP_PROJECT, else "default") and `stage`,
 which should be one of that project's plan stage ids.
 """
@@ -35,13 +46,17 @@ import os
 import tempfile
 import time
 
-DEFAULT_DIR = os.environ.get("EXP_STATUS_DIR", "~/.exp_status")
+# A rented container (OpenBayes and the like) loses ~ at each restart but keeps
+# /output: once /output/.exp_status exists, runs there report into it.
+DEFAULT_DIR = os.environ.get("EXP_STATUS_DIR") or (
+    "/output/.exp_status" if os.path.isdir("/output/.exp_status") else "~/.exp_status")
 DEFAULT_PROJECT = os.environ.get("EXP_PROJECT", "default")
 
 
 class ExpStatus:
     def __init__(self, id, stage="other", name=None, total=None, project=DEFAULT_PROJECT,
-                 dir=DEFAULT_DIR, every=10.0, note=None, spark=None, slurm_job=None, gpu=None):
+                 dir=DEFAULT_DIR, every=10.0, note=None, spark=None, slurm_job=None, gpu=None,
+                 download=None):
         self.dir = os.path.expanduser(dir)
         os.makedirs(self.dir, exist_ok=True)
         self.path = os.path.join(self.dir, f"{_safe(project)}--{_safe(id)}.json")
@@ -65,6 +80,8 @@ class ExpStatus:
             "note": note,
             **_slurm(slurm_job),
             **_where(gpu, own=True),
+            # A download: total in bytes, the pane measures the folder itself.
+            **({"kind": "download", "path": os.path.abspath(os.path.expanduser(download))} if download else {}),
         }
         self._write()
 
@@ -200,6 +217,31 @@ def _where(gpu=None, host=None, own=False):
     return out
 
 
+def _rental(root, alias, ssh, proxy, p):
+    """One line in <dir>/rentals/<alias>.txt, the form a rentals.sh script prints."""
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", alias):
+        p.error("--rental: letters, digits, . _ - only")
+    path = os.path.join(root, "rentals", f"{alias}.txt")
+    if ssh is None:
+        p.error("--rental needs --ssh")
+    if ssh.strip() == "none":
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    found = re.search(r"([\w.-]+@[\w.-]+)\s+-p\s*(\d+)", ssh) or re.search(r"ssh://([\w.-]+@[\w.-]+):(\d+)", ssh)
+    if not found:
+        p.error('--ssh: expected "ssh user@host -p PORT"')
+    if proxy and not re.fullmatch(r"[A-Za-z0-9.-]+:\d+", proxy):
+        p.error("--proxy: HOST:PORT")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parts = [alias, found.group(1), found.group(2), f"proxy={proxy}" if proxy else "", "provider=rented", f"since={int(time.time())}"]
+    with open(path, "w") as f:
+        f.write(" ".join(x for x in parts if x) + "\n")
+
+
 def _safe(id):
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in str(id))
 
@@ -236,11 +278,19 @@ def main():
     p.add_argument("--slurm-job", metavar="ID", help="the Slurm job this run is, when reporting it from outside the job")
     p.add_argument("--gpu", metavar="IDS", help="the GPUs the run is on, as nvidia-smi numbers them: 2, or 0,1")
     p.add_argument("--host", metavar="ALIAS", help="the machine the run is on, as the hub reaches it, when it is not this one")
+    p.add_argument("--download", metavar="PATH", help="a download into PATH: the pane measures its size; --total in bytes")
+    p.add_argument("--pid", type=int, help="the download's process: once it is gone the download is over")
+    p.add_argument("--rental", metavar="ALIAS", help="name a rented machine for the pane (on the hub), with --ssh")
+    p.add_argument("--ssh", metavar="CMD", help='its ssh command as the provider shows it, "ssh root@host -p40022"; none removes it')
+    p.add_argument("--proxy", metavar="HOST:PORT", help="an HTTP proxy the hub reaches it through")
     p.add_argument("--metric", action="append", default=[], help="key=value, repeatable")
     p.add_argument("--clear", metavar="ID", help="delete a run's status file")
     p.add_argument("--dir", default=DEFAULT_DIR)
     a = p.parse_args()
     root = os.path.expanduser(a.dir)
+    if a.rental:
+        _rental(root, a.rental, a.ssh, a.proxy, p)
+        return
     if a.clear:
         for name in (f"{_safe(a.project)}--{_safe(a.clear)}.json", f"{_safe(a.clear)}.json"):
             try:
@@ -262,6 +312,12 @@ def main():
     data = _load(path) or {"id": a.id, "project": a.project, "stage": "other", "name": a.id,
                            "status": "queued", "metrics": {}}
     now = int(time.time())
+    if a.download:
+        data.update({"kind": "download", "path": os.path.abspath(os.path.expanduser(a.download))})
+        if not os.path.exists(path):
+            data.update({"stage": "download", "status": "running"})
+    if a.pid:
+        data["pid"] = a.pid
     for key in ("stage", "name", "status", "note"):
         if getattr(a, key) is not None:
             data[key] = getattr(a, key)

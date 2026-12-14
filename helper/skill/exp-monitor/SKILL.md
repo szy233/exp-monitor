@@ -143,3 +143,43 @@ $R --stage step --status running --total 50000 --step 36000   # then again with 
 A run registered without a step shows 进度未上报 in the pane and gets no time-left estimate. A
 batch of N items reports `--total N` and `--step` as how many are finished, updated as they
 finish.
+
+## 5. Downloads
+
+The pane lists the person's downloads and copies on every machine on its own (wget, curl,
+aria2c, `hf download`, `snapshot_download`, modelscope, git clone, rsync, scp), with their
+speed. To give one a progress bar and a time left, register it once with its total size in
+bytes; the pane measures the target folder at each refresh and ends the run when the process
+is gone (done if the bytes all arrived, failed if not):
+
+```bash
+hf download Qwen/Qwen2.5-7B --local-dir /data/qwen7b > /tmp/dl.log 2>&1 &
+python3 ~/.exp_status/exp_status.py --project <id> --id dl-qwen7b --name "Qwen2.5-7B 权重" \
+  --download /data/qwen7b --total 15.2e9 --pid $!
+```
+
+Work the total out before you start: for a Hugging Face repo, the sum of
+`HfApi().model_info(repo, files_metadata=True).siblings[*].size`; for a URL, its
+Content-Length. In Python, `ExpStatus(id, project=..., total=bytes, download=path)` around the
+download does the same.
+
+## 6. Rented machines (OpenBayes and the like)
+
+A rented container's ssh port, and sometimes its GPUs, change at every start, so it is not a
+worker in the project file. The hub runs `~/.exp_status/rentals.sh` at each refresh, which
+names the machines running now; the pane reads each like a worker, under its alias (`ob-train`
+for the OpenBayes workspace `train`), keeps it a day after it stops, and ends its running runs
+then ("容器已停止").
+
+- On a rented machine, status files go under the folder that survives a restart: copy
+  `exp_status.py` to `/output/.exp_status/` and run it from there; once that folder exists the
+  reporter writes into it by itself (no `EXP_STATUS_DIR` needed), and the pane reads it there.
+- OpenBayes needs, once: the openbayes-user skill on the hub, the hub logged in
+  (`sh ~/.exp_status/rentals.sh login`, then `... login <code>` with the code the approval page
+  shows: the person approves it, never you), and the hub's public key added in OpenBayes's SSH
+  settings (it then works in every workspace). A hub that reaches the internet through a proxy
+  names it in `~/.exp_status/rentals.env` as `HTTPS_PROXY=http://host:port`.
+- A machine rented anywhere else: name it by hand on the hub after each start, and again when
+  its address changes:
+  `python3 ~/.exp_status/exp_status.py --rental vast1 --ssh "ssh root@1.2.3.4 -p 40022"`
+  (`--ssh none` when it is gone).

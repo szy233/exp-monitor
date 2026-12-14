@@ -32,6 +32,9 @@ export type Run = {
   gpu?: string
   /** The GPUs the run is on, numbered as on its machine, once the pane has found them. */
   gpus?: number[]
+  /** A download: its step and total are bytes, measured on the folder at `path`. */
+  kind?: 'download'
+  path?: string
 }
 
 /** One of the person's jobs on a Slurm cluster, as squeue or sacct tells it. */
@@ -103,9 +106,11 @@ export type Plan = {
 export type Gpu = {
   index: number
   uuid?: string
-  /** The processes on it, as nvidia-smi lists them, with their command lines. */
+  /** The processes on it, as nvidia-smi lists them: command line, memory in MiB and user of each. */
   pids?: number[]
   cmds?: string[]
+  mems?: number[]
+  owners?: string[]
   name: string
   util: number
   memUsed: number
@@ -130,6 +135,41 @@ export type HostState = {
   aliases?: string[]
   /** Set for a Slurm cluster's login node: the scheduler's view instead of one machine's. */
   cluster?: ClusterState
+  /** The account the hub reaches it as: its processes are the person's own. */
+  me?: string
+  /** Network in and out, bytes a second, and the fastest link in Mb/s when known. */
+  net?: { rx: number; tx: number; speed?: number }
+  /** The person's downloads and copies running on it. */
+  transfers?: Transfer[]
+  /** Set for a rented machine, whose address changes from one start to the next. */
+  rental?: Rental
+}
+
+/** A download or copy found among the person's processes: wget, hf download, rsync, ... */
+export type Transfer = {
+  pid: number
+  tool: string
+  /** What it fetches, in a few words: a repository, a file name. */
+  name: string
+  /** Seconds it has run, bytes it has read, and bytes a second just now. */
+  elapsed: number
+  bytes: number
+  rate: number
+}
+
+/** A rented machine as the person's discovery script names it. */
+export type Rental = {
+  provider: string
+  /** Its GPU as the provider calls it, when it says. */
+  label?: string
+  /** When it started, and when the pane last reached it. */
+  since?: number
+  seen: number
+  /** How the hub reached it this time. */
+  target?: string
+  port?: number
+  /** Not running any more: kept a day so its runs do not just vanish. */
+  isGone?: boolean
 }
 
 /** What the model made of a project's recent records. */
@@ -149,6 +189,8 @@ export type Snapshot = {
   fetchedAt: number
   isFetching: boolean
   error?: string
+  /** What the rental discovery script said went wrong, if anything. */
+  rentalNote?: string
 }
 
 export type View = {

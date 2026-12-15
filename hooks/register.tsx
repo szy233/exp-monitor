@@ -49,7 +49,8 @@ const TITLE = '实验进度'
 const snapshot = atom(
   { plugin: 'exp-monitor', key: 'snapshot' } as const,
   { runs: [], plans: [], hosts: [], digests: {}, fetchedAt: 0, isFetching: false } as Snapshot,
-  { shape: 'snapshot-3' },
+  // 4: GPUs carry each process's memory and owner, machines `me` and `net`.
+  { shape: 'snapshot-4' },
 )
 const view = atom(
   { plugin: 'exp-monitor', key: 'view' } as const,
@@ -626,12 +627,25 @@ export const register: Register = (on, options) => {
     // Whose work is whose. The person's projects in blues, this session's the
     // deepest, so a project's bars match its GPUs; every other user in a hue
     // of their own, the same on every machine.
-    const order = [...new Set([mine, ...all.map(one => one.project).sort()].filter((one): one is string => Boolean(one)))]
+    // Hues go first to the projects with work running now, so the few on screen
+    // never share one; idle projects take what is left.
+    const busy = new Set(all.filter(one => one.live.length).map(one => one.project))
+    const order = [
+      ...new Set(
+        [mine, ...[...busy].sort(), ...all.map(one => one.project).sort()].filter((one): one is string => Boolean(one)),
+      ),
+    ]
     const shade = (project?: string) => {
       const i = project ? order.indexOf(project) : -1
       return i >= 0 ? OURS[i % OURS.length]! : OURS_OTHER
     }
-    const titleOf = (project: string) => shortName(all.find(one => one.project === project)?.title ?? project).slice(0, 10)
+    // A legend name: a title's leading Latin words (`TTA`, `ICLR 2027`), else the project's id.
+    const titleOf = (project: string) => {
+      const title = shortName(all.find(one => one.project === project)?.title ?? project)
+      const latin = /^[\x20-\x7e]+/.exec(title)?.[0].trim() ?? ''
+      // The project's own id where the title is not Latin: a CJK name would break mid-word.
+      return (latin.length >= 3 ? latin.slice(0, 14) : project).replace(/-/g, '\u2011')
+    }
     const isOurs = (host: HostState, user: string) => Boolean(user) && user === host.me
     const others = [
       ...new Set(
@@ -655,7 +669,7 @@ export const register: Register = (on, options) => {
     }
     const ourShare = (project: string | undefined, mem: number) => {
       mark(`p:${project ?? '?'}`, shade(project), project ? titleOf(project) : '自己的其他进程', true)
-      return { key: `p:${project ?? '?'}`, color: shade(project), mem }
+      return { key: `p:${project ?? '?'}`, color: shade(project), mem, isOurs: true }
     }
     // A GPU's memory by holder: each of the person's processes by the project
     // of its run, everyone else's by user.
@@ -670,8 +684,8 @@ export const register: Register = (on, options) => {
       const projectsNear = [...new Set(runs.map(run => run.project))]
       const projectOf = (pid?: number) =>
         runs.find(run => pid !== undefined && run.pid === pid)?.project ?? (projectsNear.length === 1 ? projectsNear[0] : undefined)
-      const by = new Map<string, { key: string; color: string; mem: number }>()
-      const add = (one: { key: string; color: string; mem: number }) => {
+      const by = new Map<string, Segment & { key: string }>()
+      const add = (one: Segment & { key: string }) => {
         const had = by.get(one.key)
         if (had) had.mem += one.mem
         else by.set(one.key, { ...one })
@@ -685,7 +699,7 @@ export const register: Register = (on, options) => {
         else if (user) {
           const color = userColor.get(user) ?? OTHERS[0]!
           mark(`u:${user}`, color, user, false)
-          add({ key: `u:${user}`, color, mem })
+          add({ key: `u:${user}`, color, mem, isOurs: false })
         } else add({ key: '?', color: HUE.label, mem })
       })
       const rest = gpu.memUsed - counted
@@ -1293,9 +1307,9 @@ export const register: Register = (on, options) => {
               .map((item, i) => (
                 <Text>
                   {i > 0 ? '  ' : ''}
-                  <Text color={item.color}>■</Text>
-                  {/* A no-break space: a chip never wraps away from its name. */}
-                  <Text dimColor>{`\u00a0${item.label}`}</Text>
+                  <Text color={item.color} dimColor={!item.isOurs}>■</Text>
+                  {/* A no-break space: a chip never wraps away from its name. Others' names quieter. */}
+                  <Text dimColor={!item.isOurs}>{`\u00a0${item.label}`}</Text>
                 </Text>
               ))}
           </Text>

@@ -14,17 +14,21 @@ export const HUE = {
 }
 
 /**
- * Who holds what. The person's own work is blue, one depth per project, so a
- * project's bars in the task tab match its GPUs; the first (the session's own
- * project) deepest, the next one light, so neighbours stand apart. Everyone
- * else gets a hue of their own, never blue, red or green, which the pane keeps
- * for running, failed and done.
+ * Who holds what. The person's own work is in cool, vivid colors, one hue per
+ * project (blue for the session's own, then purple, cyan, light indigo, teal, sky:
+ * the first three, the usual few at once, as far apart as cool hues go),
+ * so a project's bars in the task tab match its GPUs and two projects never
+ * look alike, on a dark background as on a light one. Everyone else is warm or
+ * neutral, a hue each, and drawn faded (OTHER_OPACITY), so the person's own
+ * stands out wherever it is.
  */
-export const OURS = ['#1d4ed8', '#7fb2f7', '#3b82f6', '#1e3a8a', '#a9cdfb', '#2f6fe0']
-/** The person's own process that no run of theirs accounts for. */
-export const OURS_OTHER = '#5c8fd6'
-// Twelve hues away from the blues: a lab's dozen users each get their own.
-export const OTHERS = ['#f08c2e', '#a970e8', '#e0609e', '#1fa99a', '#c9a227', '#8a6b4e', '#6b7fa3', '#c26a6a', '#5a9e4b', '#a3b52a', '#8c2d3c', '#4e4e4e']
+export const OURS = ['#3b82f6', '#a855f7', '#22d3ee', '#818cf8', '#14b8a6', '#7dd3fc']
+/** The person's own process that no run of theirs accounts for: theirs, but quieter. */
+export const OURS_OTHER = '#8ea4c8'
+// Twelve warm or neutral hues: a lab's dozen users each get their own, none of them cool.
+export const OTHERS = ['#f08c2e', '#e0609e', '#c9a227', '#8a6b4e', '#c26a6a', '#a3b52a', '#8c2d3c', '#d9a679', '#b5651d', '#9c9a6a', '#c77dba', '#7f8c6e']
+/** How strongly other people's share is drawn: it blends into either background. */
+export const OTHER_OPACITY = 0.5
 
 const FONT = `-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif`
 const clamp = (ratio: number) => Math.min(1, Math.max(0, ratio))
@@ -185,7 +189,8 @@ export function pills(items: { count: number; label: string; color: string }[], 
 }
 
 /** A share of a GPU's memory: whose (the color) and how many MiB. */
-export type Segment = { color: string; mem: number }
+/** One holder's share of a GPU: `isOurs` true for the person's own, false for someone else's (drawn faded), absent when unknown. */
+export type Segment = { color: string; mem: number; isOurs?: boolean }
 
 /**
  * GPUs, a row each: a label (a machine's GPU index, or a cluster job's node),
@@ -213,25 +218,29 @@ export function gpus(
     const cy = i * row + row / 2
     const top = cy - 3
     const segs = (gpu.segs ?? []).filter(seg => seg.mem > 0)
-    const lead = [...segs].sort((a, b) => b.mem - a.mem)[0]?.color
-    const busy = lead ?? (gpu.util >= 60 ? HUE.running : gpu.util >= 10 ? '#7aa7f0' : HUE.label)
+    const lead = [...segs].sort((a, b) => b.mem - a.mem)[0]
+    const busy = lead?.color ?? HUE.label
+    // The load is drawn as the main holder's: faded when that is someone else.
+    const fade = (seg?: Segment) => (seg?.isOurs === false ? ` fill-opacity="${OTHER_OPACITY}"` : '')
+    // A GPU holding the person's own work has its number in that work's color.
+    const own = [...segs].filter(seg => seg.isOurs).sort((a, b) => b.mem - a.mem)[0]
     const ink = gpu.warn ? HUE.stale : HUE.label
     const memX = labelW + utilW + 6
     parts.push(
-      `<text x="0" y="${cy}" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${HUE.label}">${esc(fit(gpu.label, size, labelW - 4))}</text>`,
+      `<text x="0" y="${cy}" dominant-baseline="central" font-family="${FONT}" font-size="${size}" font-weight="${own ? 700 : 400}" fill="${own?.color ?? HUE.label}">${esc(fit(gpu.label, size, labelW - 4))}</text>`,
       `<rect x="${labelW}" y="${top}" width="${utilW}" height="6" rx="3" fill="${HUE.track}"/>`,
-      gpu.util > 0 ? `<rect x="${labelW}" y="${top}" width="${Math.max(6, clamp(gpu.util / 100) * utilW).toFixed(1)}" height="6" rx="3" fill="${busy}"/>` : '',
+      gpu.util > 0 ? `<rect x="${labelW}" y="${top}" width="${Math.max(6, clamp(gpu.util / 100) * utilW).toFixed(1)}" height="6" rx="3" fill="${busy}"${fade(lead)}/>` : '',
       `<rect x="${memX}" y="${top}" width="${memW}" height="6" rx="3" fill="${HUE.track}"/>`,
     )
     // Memory: each holder's share side by side, a hairline apart; without
     // holders, the whole of it in one color.
-    const shares = segs.length ? segs : gpu.memUsed > 0 ? [{ color: gpu.memTotal && gpu.memUsed / gpu.memTotal >= 0.9 ? HUE.stale : HUE.label, mem: gpu.memUsed }] : []
+    const shares: Segment[] = segs.length ? segs : gpu.memUsed > 0 ? [{ color: gpu.memTotal && gpu.memUsed / gpu.memTotal >= 0.9 ? HUE.stale : HUE.label, mem: gpu.memUsed }] : []
     let x = memX
     for (const seg of shares) {
       const w = gpu.memTotal ? clamp(seg.mem / gpu.memTotal) * memW : 0
       const drawn = Math.min(Math.max(w, 3), memX + memW - x)
       if (drawn <= 0.5) continue
-      parts.push(`<rect x="${x.toFixed(1)}" y="${top}" width="${Math.max(1, drawn - 1).toFixed(1)}" height="6" rx="1" fill="${seg.color}"/>`)
+      parts.push(`<rect x="${x.toFixed(1)}" y="${top}" width="${Math.max(1, drawn - 1).toFixed(1)}" height="6" rx="1" fill="${seg.color}"${fade(seg)}/>`)
       x += drawn
     }
     parts.push(

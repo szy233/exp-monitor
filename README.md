@@ -16,9 +16,11 @@ asking Claude for a status every time:
   each with its size so far and its speed.
 - **Resources tab** — every machine any of your projects uses, btop-style: its shortest name with CPU
   (measured from `/proc/stat`) and memory meters, its network in and out, then per GPU its load and
-  its memory split by who holds it, **in colors instead of names**: your own jobs in shades of blue,
-  one shade per project (the session's own project darkest), everyone else in a color of their own,
-  with a legend on top. A **Slurm cluster** is drawn the same way: its GPUs are the ones your running
+  its memory split by who holds it, **in colors instead of names**: your own jobs in vivid cool
+  colors, one hue per project (blue for the session's own, then purple, cyan…, given first to the
+  projects with jobs running so the few on screen never share one), everyone else in a warm or
+  neutral color of their own, drawn faded so your own stands out on a dark or a light background;
+  a GPU holding your work has its number in that work's color, and a legend sits on top. A **Slurm cluster** is drawn the same way: its GPUs are the ones your running
   jobs hold, each with its real load, memory and the time left before the job's limit; idle GPUs and
   jobs near their limit are flagged.
 - **Rented machines** (OpenBayes, or any machine whose ssh changes at each start): found anew at

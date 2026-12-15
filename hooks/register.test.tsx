@@ -504,7 +504,7 @@ test('a cluster is drawn like a machine: its jobs as runs, its GPUs with their l
     if (surface === 'desktop') {
       const alts = (await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)
       // Each job's GPUs in its project's color: no names, only the time left.
-      expect(alts).toContain('gpu1:3 97% 10G/80G TTA 崩塌机理 剩 ~2d；gpu1:0 0% 14G/80G TTA 崩塌机理 剩 ~23h · 空转；gpu1:1 3% 0G/80G TTA 崩塌机理 剩 ~23h · 空转')
+      expect(alts).toContain('gpu1:3 97% 10G/80G TTA 剩 ~2d；gpu1:0 0% 14G/80G TTA 剩 ~23h · 空转；gpu1:1 3% 0G/80G TTA 剩 ~23h · 空转')
       // The title line's meters: CPU and memory allocated across the cluster.
       expect(alts).toContain('CPU 19% MEM 0%')
     } else {
@@ -762,7 +762,7 @@ test('a rented machine shows as one of the machines, and once stopped stays a da
   expect((await ui.find({ type: 'Text', text: /^● ob-train/ }))?.text).toBe('● ob-train OpenBayes · RTX 5090 · 已开 ~3h')
   // The container hides its processes: its memory is the project's whose run is on it.
   const alts = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt))
-  expect(alts).toContain('0 80% 20G/32G TTA 崩塌机理')
+  expect(alts).toContain('0 80% 20G/32G TTA')
   await ui.unmount()
 
   // The workspace stopped: the script names it no more.

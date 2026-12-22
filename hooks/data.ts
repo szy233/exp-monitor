@@ -46,6 +46,9 @@ export function readOptions(raw: Record<string, unknown>): Options {
   }
 }
 
+// Seconds the CPU, network and transfer readings are measured over.
+const SAMPLE_SEC = 3
+
 // Interfaces that carry no traffic of their own: loopback, containers, bridges, tunnels.
 const VIRTUAL = 'lo|docker*|veth*|br-*|virbr*|cni*|flannel*|cali*|kube*|tun*|tap*|tailscale*|wg*|zt*'
 // The person's downloads and copies, by the program's name or the call that fetches.
@@ -63,18 +66,32 @@ function workerScript(dir: string) {
     `for d in ${dirs}; do for f in "$d"/*.json; do [ -f "$f" ] && { echo "@@FILE $f"; cat "$f"; echo; }; done; done`,
     // A registered download: its folder's size now, and whether its process lives.
     `for d in ${dirs}; do for f in "$d"/*.json; do grep -q '"kind": *"download"' "$f" 2>/dev/null && grep -q '"status": *"running"' "$f" || continue; p=$(sed -n 's/.*"path": *"\\([^"]*\\)".*/\\1/p' "$f"); k=$(sed -n 's/.*"pid": *\\([0-9][0-9]*\\).*/\\1/p' "$f"); a=-; [ -n "$k" ] && { kill -0 "$k" 2>/dev/null && a=1 || a=0; }; [ -n "$p" ] && echo "@@SIZE $(date +%s) $a $f $(timeout 20 du -sb "$p" 2>/dev/null | cut -f1)"; done; done`,
+    // Every running run that names its process: whether that process lives, and
+    // when it started, so a pid a later process took over is not taken for it.
+    `for d in ${dirs}; do for f in "$d"/*.json; do grep -q '"status": *"running"' "$f" 2>/dev/null || continue; k=$(sed -n 's/.*"pid": *\\([0-9][0-9]*\\).*/\\1/p' "$f"); [ -n "$k" ] || continue; if [ -d "/proc/$k" ]; then e=$(ps -o etimes= -p "$k" 2>/dev/null | tr -d ' '); echo "@@ALIVE $f 1 $(( $(date +%s) - \${e:-0} ))"; else echo "@@ALIVE $f 0 -"; fi; done; done`,
     `echo "@@SYS $(hostname) $(nproc) $(cut -d' ' -f1 /proc/loadavg) $(free -m | awk '/^Mem:/{print $2, $7}')"`,
     'echo "@@ME $(id -un)"',
-    // Busy and idle jiffies, bytes in and out, and each download's bytes read,
-    // twice a second apart. Printed as integers: awk's %.6g would round them away.
+    // Busy and idle jiffies, bytes in and out, and each transfer's bytes read and
+    // written (its child processes' too: git clone fetches in a child), over a
+    // few seconds. Printed as integers: awk's %.6g would round them away.
     `c() { awk '/^cpu /{printf "%.0f %.0f", $2+$3+$4+$7+$8+$9, $5+$6}' /proc/stat; }`,
     `n() { awk 'NR>2 {sub(/^ +/, ""); split($0, a, /[: ]+/); if (a[1] !~ /^(${VIRTUAL.replace(/\*/g, '')})/) {r+=a[2]; t+=a[10]}} END {printf "%.0f %.0f", r, t}' /proc/net/dev 2>/dev/null; }`,
     `x=$(ps -u "$(id -u)" -o pid=,etimes=,args= 2>/dev/null | awk '$2>=10' | grep -E '${TRANSFER}' | grep -v -e grep -e '@@' | awk '{print $1}' | head -n 20)`,
-    `io() { for p in $x; do echo "$p $(awk '/^rchar/{print $2}' /proc/$p/io 2>/dev/null)"; done; }`,
-    'c1=$(c); n1=$(n); i1=$(io); sleep 1; c2=$(c); n2=$(n); i2=$(io)',
+    `pp=$(ps -u "$(id -u)" -o pid=,ppid= 2>/dev/null)`,
+    // One transfer is one tree: a copy whose parent is a copy too (rsync's
+    // receiver, git's fetch helper) is counted under its parent.
+    `x=$(for p in $x; do d=$(echo "$pp" | awk -v p="$p" '$1==p{print $2}'); case " $(echo $x) " in (*" $d "*) ;; (*) echo "$p";; esac; done)`,
+    `kids() { echo "$pp" | awk -v r="$1" '{p[$1]=$2} END {s[r]=1; do {c=0; for (k in p) if (!(k in s) && (p[k] in s)) {s[k]=1; c=1}} while (c); for (k in s) print k}'; }`,
+    // The busiest process of the tree, not their sum: the same bytes pass
+    // through each (read from the socket, written down a pipe, written to disk).
+    `io() { for p in $x; do r=0; w=0; for k in $(kids "$p"); do set -- $(awk '/^rchar/{r=$2} /^wchar/{w=$2} END{printf "%.0f %.0f", r, w}' /proc/$k/io 2>/dev/null); [ "\${1:-0}" -gt "$r" ] && r=$1; [ "\${2:-0}" -gt "$w" ] && w=$2; done; echo "$p $r $w"; done; }`,
+    `W=${SAMPLE_SEC}`,
+    'c1=$(c); n1=$(n); i1=$(io); sleep $W; c2=$(c); n2=$(n); i2=$(io)',
     'echo "@@CPU $c1 $c2"',
-    `echo "@@NET $n1 $n2 $(for i in /sys/class/net/*; do case \${i##*/} in ${VIRTUAL}) ;; *) cat "$i/speed" 2>/dev/null;; esac; done | sort -n | tail -n 1)"`,
-    `for p in $x; do echo "@@DL $p $(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ') $(echo "$i1" | awk -v p="$p" '$1==p{print $2}') $(echo "$i2" | awk -v p="$p" '$1==p{print $2}') $(tr '\\0\\n' '  ' < /proc/$p/cmdline 2>/dev/null | cut -c1-300)"; done`,
+    // The link's speed: the one the default route leaves by, else the fastest.
+    `v=$(ip route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i+1); exit}}'); s=$(cat "/sys/class/net/$v/speed" 2>/dev/null); [ "\${s:-0}" -gt 0 ] 2>/dev/null || s=$(for i in /sys/class/net/*; do case \${i##*/} in (${VIRTUAL}) ;; (*) cat "$i/speed" 2>/dev/null;; esac; done | sort -n | tail -n 1)`,
+    'echo "@@NET $n1 $n2 ${s:-0} $W"',
+    `for p in $x; do echo "@@DL $p $(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ') $(echo "$i1" | awk -v p="$p" '$1==p{print $2, $3}') $(echo "$i2" | awk -v p="$p" '$1==p{print $2, $3}') $W $(tr '\\0\\n' '  ' < /proc/$p/cmdline 2>/dev/null | cut -c1-300)"; done`,
     'if command -v nvidia-smi >/dev/null 2>&1; then',
     '  echo @@GPU; nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits',
     // Each process: its GPU, memory, user (in full: ps cuts long names), pid and command line (last: it may hold commas).
@@ -193,6 +210,7 @@ function toRun(raw: Record<string, unknown>, where: string, file?: string): Run 
     gpu: raw.gpu === undefined || raw.gpu === null ? undefined : String(raw.gpu),
     kind: raw.kind === 'download' ? 'download' : undefined,
     path: typeof raw.path === 'string' ? raw.path : undefined,
+    base: num(raw, 'base'),
     slurm: raw.slurmJob ? { id: String(raw.slurmJob), name: String(raw.name ?? id), state: '', elapsed: 0, gpus: 0 } : undefined,
   }
 }
@@ -226,6 +244,22 @@ function toPlan(raw: Record<string, unknown>, where: string, file?: string): Pla
   }
 }
 
+/**
+ * The projects one folder holds: its `project`, then each of `projects` (ids,
+ * or `{project, title}`), so one folder can carry several directions.
+ */
+export function projectIds(config: { project?: unknown; projects?: unknown }): string[] {
+  const ids: string[] = []
+  if (typeof config.project === 'string' && config.project) ids.push(config.project)
+  if (Array.isArray(config.projects)) {
+    for (const one of config.projects) {
+      const id = typeof one === 'string' ? one : typeof one === 'object' && one !== null ? (one as { project?: unknown }).project : undefined
+      if (typeof id === 'string' && id && !ids.includes(id)) ids.push(id)
+    }
+  }
+  return ids
+}
+
 /** A project's latest records as the hub printed them. */
 export type Notes = { project: string; root: string; sig: string; text: string }
 
@@ -248,6 +282,8 @@ export function parse(stdout: string): Parsed {
   const uuids = new Map<string, Gpu>()
   // A registered download's size, applied once its host's files are all read.
   let sizes: { at: number; alive: string; file: string; bytes: number }[] = []
+  // Whether each running run's process lives, applied once its host is read whole.
+  let alive: Alive[] = []
   let rentalNote: string | undefined
   let root: { path: string; config: string[]; sig: string; text: string[]; inConfig: boolean } | undefined
 
@@ -274,7 +310,9 @@ export function parse(stdout: string): Parsed {
   const closeHost = () => {
     closeFile()
     if (host) applySizes(runs, host.host, sizes)
+    if (host) applyAlive(runs, host, alive)
     sizes = []
+    alive = []
     if (host && slurm.length) host.cluster = parseSlurm(slurm)
     if (host && !host.isOk) host.error = noise.join(' ').slice(0, 160) || 'ssh 失败'
     host = undefined
@@ -285,9 +323,9 @@ export function parse(stdout: string): Parsed {
   const closeRoot = () => {
     if (!root) return
     try {
-      const config = JSON.parse(root.config.join('\n')) as { project?: unknown; skip?: unknown; workers?: unknown; clusters?: unknown }
-      if (typeof config.project === 'string' && !config.skip && root.sig) {
-        notes.push({ project: config.project, root: root.path, sig: root.sig, text: root.text.join('\n').slice(-4000) })
+      const config = JSON.parse(root.config.join('\n')) as { project?: unknown; projects?: unknown; skip?: unknown; workers?: unknown; clusters?: unknown }
+      if (!config.skip && root.sig) {
+        for (const project of projectIds(config)) notes.push({ project, root: root.path, sig: root.sig, text: root.text.join('\n').slice(-4000) })
       }
       if (!config.skip) {
         for (const key of ['workers', 'clusters'] as const) {
@@ -352,14 +390,30 @@ export function parse(stdout: string): Parsed {
     } else if (text.startsWith('@@ME ') && host) {
       host.me = text.slice(5).trim() || undefined
     } else if (text.startsWith('@@NET ') && host) {
-      const [r1, t1, r2, t2, speed] = text.slice(6).trim().split(/\s+/).map(Number)
+      const [r1, t1, r2, t2, speed, secs] = text.slice(6).trim().split(/\s+/).map(Number)
+      const over = secs && secs > 0 ? secs : 1
       if ([r1, t1, r2, t2].every(n => Number.isFinite(n))) {
-        host.net = { rx: Math.max(0, r2! - r1!), tx: Math.max(0, t2! - t1!), speed: speed && speed > 0 ? speed : undefined }
+        host.net = {
+          rx: Math.round(Math.max(0, r2! - r1!) / over),
+          tx: Math.round(Math.max(0, t2! - t1!) / over),
+          speed: speed && speed > 0 ? speed : undefined,
+        }
       }
     } else if (text.startsWith('@@DL ') && host) {
-      const [pid, elapsed, r1, r2, ...cmd] = text.slice(5).trim().split(/\s+/)
-      const one = transferOf(Number(pid), Number(elapsed), Number(r1), Number(r2), cmd.join(' '))
+      // `pid elapsed r1 w1 r2 w2 secs cmd…`; an older worker printed `pid elapsed r1 r2 cmd…`.
+      const parts = text.slice(5).trim().split(/\s+/)
+      const isWide = parts.length >= 7 && parts.slice(2, 7).every(one => /^\d+$/.test(one))
+      const one = isWide
+        ? transferOf(Number(parts[0]), Number(parts[1]), Number(parts[2]), Number(parts[4]), parts.slice(7).join(' '), {
+            w1: Number(parts[3]),
+            w2: Number(parts[5]),
+            secs: Number(parts[6]),
+          })
+        : transferOf(Number(parts[0]), Number(parts[1]), Number(parts[2]), Number(parts[3]), parts.slice(4).join(' '))
       if (one) host.transfers = [...(host.transfers ?? []), one]
+    } else if (text.startsWith('@@ALIVE ') && host) {
+      const [file, flag, start] = text.slice(8).trim().split(/\s+/)
+      if (file) alive.push({ file, isAlive: flag === '1', start: Number(start) || undefined })
     } else if (text.startsWith('@@SIZE ') && host) {
       const [at, alive, file, bytes] = text.slice(7).trim().split(/\s+/)
       if (file) sizes.push({ at: Number(at), alive: alive ?? '-', file, bytes: Number(bytes) })
@@ -434,7 +488,8 @@ function applySizes(runs: Run[], where: string, sizes: { at: number; alive: stri
     const i = runs.findIndex(run => run.where === where && run.file === size.file && run.kind === 'download')
     const run = runs[i]
     if (!run) continue
-    const step = Number.isFinite(size.bytes) ? size.bytes : run.step
+    // What the folder held before the download began is not the download's.
+    const step = Number.isFinite(size.bytes) ? Math.max(0, size.bytes - (run.base ?? 0)) : run.step
     const isOver = size.alive === '0' && run.status === 'running'
     const isAll = !run.total || (step ?? 0) >= run.total * 0.98
     runs[i] = {
@@ -448,11 +503,65 @@ function applySizes(runs: Run[], where: string, sizes: { at: number; alive: stri
   }
 }
 
+type Alive = { file: string; isAlive: boolean; start?: number }
+
+/**
+ * A running run whose process the machine shows is alive. One whose process is
+ * gone ended without saying so (killed, out of memory, a crash, or a script
+ * that never reported its end): done when it had reached its total, else
+ * ended. A process younger than the run is another that took over the pid.
+ * Only a process on the machine its file is on is checked.
+ */
+function applyAlive(runs: Run[], host: HostState, alive: Alive[]) {
+  for (const one of alive) {
+    const i = runs.findIndex(run => run.where === host.host && run.file === one.file)
+    const run = runs[i]
+    if (!run || run.status !== 'running' || run.slurm || run.kind === 'download') continue
+    if (run.host !== run.where && run.host !== host.hostname) continue
+    const isOurs = one.isAlive && (one.start === undefined || run.started === undefined || one.start <= run.started + 300)
+    if (isOurs) {
+      runs[i] = { ...run, alive: true }
+      continue
+    }
+    const isAll = Boolean(run.total) && (run.step ?? 0) >= run.total! * 0.999
+    runs[i] = {
+      ...run,
+      alive: false,
+      status: isAll ? 'done' : 'killed',
+      finished: run.updated ?? run.started,
+      note: isAll ? run.note : '进程已结束，未上报结果',
+    }
+  }
+}
+
 const TOOLS = /^(wget|curl|aria2c|axel|gdown|rclone|huggingface-cli|hf|modelscope|ossutil|ossutil64|lftp|rsync|scp|git|git-lfs)$/
 const base = (path: string) => path.replace(/\/+$/, '').split('/').pop() ?? path
 
-/** A download or copy from its process line: the tool, and what it fetches in a few words. */
-export function transferOf(pid: number, elapsed: number, r1: number, r2: number, cmd: string): Transfer | undefined {
+/** Where a copy goes: up when its last argument is another machine or a bucket, else down. */
+function directionOf(tool: string, rest: string[]): 'down' | 'up' {
+  if (rest.some(arg => /^(-T|--upload-file)$/.test(arg))) return 'up'
+  const plain = rest.filter(arg => !arg.startsWith('-'))
+  const target = plain[plain.length - 1] ?? ''
+  if (['rsync', 'scp'].includes(tool) && plain.length >= 2) return /^[^/\s:]+:/.test(target) && !/^[a-z]+:\/\//i.test(target) ? 'up' : 'down'
+  if (tool === 'rclone' && plain.length >= 3) return /^[^/\s:]+:/.test(target) ? 'up' : 'down'
+  if (/^ossutil/.test(tool) && plain.length >= 3) return /^oss:\/\//.test(target) ? 'up' : 'down'
+  if (tool === 'lftp' && rest.some(arg => /\b(put|mput|mirror -R)\b/.test(arg))) return 'up'
+  return 'down'
+}
+
+/**
+ * A download or copy from its process line: the tool, what it fetches in a few
+ * words, and which way. Given the bytes written too (`extra`), a download
+ * counts what it wrote and an upload what it read, over the sampled seconds.
+ */
+export function transferOf(
+  pid: number,
+  elapsed: number,
+  r1: number,
+  r2: number,
+  cmd: string,
+  extra?: { w1: number; w2: number; secs: number },
+): Transfer | undefined {
   if (!(pid > 0)) return undefined
   const args = cmd.trim().split(/\s+/).filter(Boolean)
   // The program itself must fetch: not a shell or `timeout` that runs one.
@@ -479,15 +588,23 @@ export function transferOf(pid: number, elapsed: number, r1: number, r2: number,
       name = file ? base(file) : base(url)
     }
   } else name = base((plain[0] ?? '').replace(/^[^:]*:/, ''))
-  const bytes = Number.isFinite(r2) ? r2 : 0
+  const dir = directionOf(tool, rest)
+  const ok = (n: number) => (Number.isFinite(n) ? n : 0)
+  const secs = extra && extra.secs > 0 ? extra.secs : 1
+  const read = { at: ok(r2), rate: Math.max(0, ok(r2) - ok(r1)) / secs }
+  const wrote = extra ? { at: ok(extra.w2), rate: Math.max(0, ok(extra.w2) - ok(extra.w1)) / secs } : read
+  // Down: the bytes it wrote (what it read also holds its own libraries); up: what it read.
+  const own = dir === 'up' ? read : wrote
   return {
     pid,
     tool,
     name: (name || tool).slice(0, 60),
+    dir,
     // Some containers' ps counts from a boot long gone: such an age is unknown.
     elapsed: Number.isFinite(elapsed) && elapsed < 1e8 ? elapsed : 0,
-    bytes,
-    rate: Number.isFinite(r1) && Number.isFinite(r2) ? Math.max(0, r2 - r1) : 0,
+    bytes: own.at,
+    // Bytes over the wire show on both sides of a copy: the larger is the transfer.
+    rate: Math.round(Math.max(read.rate, wrote.rate)),
   }
 }
 
@@ -541,8 +658,11 @@ export const runKey = (run: Run) => `${run.where}|${run.project}|${run.id}`
 // nothing new can arrive, so only the jobs' own silence counts.
 export const isStale = (run: Run, at: number, opts: Options) =>
   run.status === 'running' && run.updated !== undefined && at - run.updated > opts.staleMin * 60
+// A queued run waits days at most; one older is a plan nobody carried out.
 export const isLost = (run: Run, at: number, opts: Options) =>
-  run.status === 'running' && run.updated !== undefined && at - run.updated > opts.lostHours * 3600
+  run.updated !== undefined &&
+  ((run.status === 'running' && run.alive !== true && at - run.updated > opts.lostHours * 3600) ||
+    (run.status === 'queued' && !run.slurm && at - run.updated > Math.max(opts.lostHours * 3600, 2 * 86400)))
 
 export function runRatio(run: Run): number | undefined {
   if (run.status === 'done') return 1
@@ -651,7 +771,7 @@ export function projects(snap: Snapshot, opts: Options): ProjectView[] {
     const counted = stages.filter(stage => stage.status !== 'skipped')
     const lost = runs.filter(run => isLost(run, at, opts))
     const live = runs.filter(run => run.status === 'running' && !isLost(run, at, opts))
-    const queued = runs.filter(run => run.status === 'queued')
+    const queued = runs.filter(run => run.status === 'queued' && !isLost(run, at, opts))
     const ended = runs.filter(run => run.status === 'done' || run.status === 'failed' || run.status === 'killed')
     // The plan's current stage, unless it is finished and a later one has
     // started: plans are written by hand and lag behind the runs.

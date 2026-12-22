@@ -17,6 +17,7 @@ import {
   gpuText,
   machineOf,
   placeGpus,
+  projectIds,
   hubScript,
   isLost,
   isStale,
@@ -125,7 +126,7 @@ const isSnapshot = (value: unknown): value is Snapshot =>
 
 // Every session shares the last fetch under a key of this version's own, so a
 // session still on an older version never hands its data to a newer one.
-const SHARED = 'snapshot-v10'
+const SHARED = 'snapshot-v11'
 const LOCK = 'fetch-lock'
 // This copy of the module, to tell its own lock from another session's.
 const me = Math.random().toString(36).slice(2)
@@ -159,28 +160,46 @@ async function tick($: EngineInterface, opts: Options, maxAge: number) {
   void refresh($, opts)
 }
 
+/**
+ * The folder and the ones above it, nearest first, short of a home or the root:
+ * a session in a worktree (`<project>/.claude/worktrees/<name>`, which git
+ * leaves the untracked config out of) or a subfolder reads its project's config.
+ */
+export function foldersUp(cwd: string): string[] {
+  const parts = cwd.replace(/\/+$/, '').split('/')
+  const out: string[] = []
+  for (let n = parts.length; n > 1; n--) {
+    const dir = parts.slice(0, n).join('/')
+    if (/^(\/(home|Users)\/[^/]+|\/root|\/tmp)$/.test(dir) || out.length >= 8) break
+    out.push(dir)
+  }
+  return out
+}
+
 async function loadSetup($: EngineInterface, cwd: string): Promise<Setup> {
   let config: ProjectConfig | undefined
-  try {
-    const raw = JSON.parse(await $.fs.read(`${cwd}/${CONFIG_FILE}`)) as unknown
-    if (typeof raw === 'object' && raw !== null) config = raw as ProjectConfig
-  } catch {
-    config = undefined
+  for (const dir of foldersUp(cwd)) {
+    try {
+      const raw = JSON.parse(await $.fs.read(`${dir}/${CONFIG_FILE}`)) as unknown
+      if (typeof raw === 'object' && raw !== null) config = raw as ProjectConfig
+      break
+    } catch {
+      // None here: look one folder up.
+    }
   }
-  const had = await read($, setup)
-  const state = config
-    ? config.skip
-      ? 'skipped'
-      : 'ready'
-    : had.cwd === cwd && had.state === 'started'
-      ? 'started'
-      : (await $.store.get(`init:${cwd}`))
-        ? 'started'
-        : 'missing'
+  // An initialization asked for is under way for half an hour at most: one cc
+  // never finished (stopped, or the session moved on) is offered again, not
+  // shown as under way in every later session.
+  const asked = (await $.store.get(`init:${cwd}`)) as number | undefined
+  const isUnderWay = typeof asked === 'number' && Date.now() / 1000 - asked < INIT_TTL
+  if (config && asked !== undefined) await $.store.delete(`init:${cwd}`)
+  const state = config ? (config.skip ? 'skipped' : 'ready') : isUnderWay ? 'started' : 'missing'
   const next: Setup = { cwd, state, config: config ?? {} }
   await update($, setup, () => next)
   return next
 }
+
+const INIT_TTL = 1800
 
 // A home, root or temp folder is no project, nor one holding nothing a project
 // holds: neither is initialized unasked.
@@ -196,7 +215,24 @@ async function isProjectDir($: EngineInterface, cwd: string): Promise<boolean> {
   }
 }
 
+// The folders where the person hid the offer to initialize, kept across sessions.
+const HIDE_INIT = 'hide-init'
+async function isInitHidden($: EngineInterface, cwd: string): Promise<boolean> {
+  const list = (await $.store.get(HIDE_INIT)) as string[] | undefined
+  return Array.isArray(list) && list.includes(cwd)
+}
+async function hideInit($: EngineInterface, cwd: string) {
+  const list = ((await $.store.get(HIDE_INIT)) as string[] | undefined) ?? []
+  if (!list.includes(cwd)) await $.store.set(HIDE_INIT, [...list, cwd].slice(-200))
+  // The band redraws on a write to what it reads: nudge the setup it reads.
+  await update($, setup, (one): Setup => ({ ...one }))
+  void $.ui.toast('已隐藏本文件夹的初始化提示；需要时输入 /exp-init')
+}
+
 async function startInit($: EngineInterface, cwd: string) {
+  // Asked for in so many words: the folder's band shows again.
+  const hidden = (await $.store.get(HIDE_INIT)) as string[] | undefined
+  if (Array.isArray(hidden) && hidden.includes(cwd)) await $.store.set(HIDE_INIT, hidden.filter(one => one !== cwd))
   await $.store.set(`init:${cwd}`, Math.floor(Date.now() / 1000))
   await update($, setup, (one): Setup => ({ ...one, state: 'started' }))
   await $.prompt.submit({ text: INIT_PROMPT })
@@ -518,30 +554,53 @@ export const register: Register = (on, options) => {
     const openButton = <Button key="exp-open" label="实验面板" variant="primary" onPress={openPane} />
 
     if (here.state !== 'ready') {
+      if (await isInitHidden($, here.cwd)) return next(e)
+      const isUnderWay = here.state === 'started'
+      // Folded to one quiet word; the pointer over it unfolds the offer to initialize.
       return (
-        <Box flexDirection="row" justifyContent="flex-end" gap={1}>
-          <Text dimColor wrap="truncate">
-            {here.state === 'started' ? '实验监控初始化中…' : '本项目未初始化实验监控'}
-          </Text>
-          {here.state === 'missing' && <Button key="exp-init" label="初始化" onPress={() => void startInit($, here.cwd)} />}
-          {openButton}
+        <Box key="exp-band" flexDirection="row" justifyContent="flex-end" alignItems="center" gap={1}>
+          {isUnderWay && (
+            <Text dimColor wrap="truncate">
+              初始化中…
+            </Text>
+          )}
+          <Box display="none" hover={{ display: 'flex' }} flexDirection="row" alignItems="center" gap={1}>
+            {!isUnderWay && (
+              <Text dimColor wrap="truncate">
+                本项目未初始化实验监控
+              </Text>
+            )}
+            <Button key="exp-init" label={isUnderWay ? '重新初始化' : '初始化'} onPress={() => void startInit($, here.cwd)} />
+            <Button key="exp-hide" label="不再显示" role="dismiss" onPress={() => void hideInit($, here.cwd)} />
+          </Box>
+          <Button key="exp-open" plain onPress={openPane}>
+            <Text dimColor>实验 ▸</Text>
+          </Button>
         </Box>
       )
     }
 
     const eff = effective(opts, here.config)
     const snap = await read($, snapshot)
-    const one = viewsOf(snap, eff).find(p => p.project === here.config.project)
-    const live = one?.live ?? []
+    // A folder may hold several directions: the band speaks for the one working
+    // now (else the latest active) and counts what the others have running.
+    const ids = projectIds(here.config)
+    const ours = viewsOf(snap, eff)
+      .filter(p => ids.includes(p.project))
+      .sort((a, b) => b.live.length - a.live.length || b.lastActive - a.lastActive)
+    const one = ours[0]
+    const live = ours.flatMap(p => p.live)
+    const others = ours.slice(1).filter(p => p.live.length > 0).length
     const now = Math.floor(Date.now() / 1000)
     const lefts = live.map(run => leftText(run, now)).filter(text => text.startsWith('剩') || text === '即将完成')
     const [full, empty] = lineBar(one?.ratio ?? 0, Math.max(6, Math.min(16, e.props.bodyColumns - 50)))
     const doing = one?.digest?.now ?? one?.current?.title
+    const name = ids.length > 1 ? one?.title ?? here.config.title ?? ids[0] : here.config.title ?? here.config.project ?? one?.title ?? '实验'
 
     return (
       <Box flexDirection="row" justifyContent="flex-end" alignItems="center" gap={1}>
         <Text wrap="truncate">
-          <Text dimColor>{here.config.title ?? here.config.project ?? '实验'} </Text>
+          <Text dimColor>{name} </Text>
           {doing && <Text>{doing} </Text>}
           {!Svg && (
             <Text>
@@ -555,6 +614,7 @@ export const register: Register = (on, options) => {
           <Text>{pct(one?.ratio ?? 0)}</Text>
           {' · '}
           {live.length} 运行中{lefts[0] ? ` · ${lefts.sort()[0]}` : ''}
+          {others > 0 ? ` · 另 ${others} 个方向在跑` : ''}
         </Text>
         {openButton}
       </Box>
@@ -575,14 +635,18 @@ export const register: Register = (on, options) => {
     const px = Math.max(160, cols * 7)
     // Under 50 cells (the usual width beside a chat) rows stack instead of spreading.
     const isNarrow = cols < 50
-    const mine = here.config.project
-    // The session's own project leads, open; the rest follow by activity.
-    const all = [...viewsOf(snap, eff)].sort((a, b) => Number(b.project === mine) - Number(a.project === mine))
-    const active = all.filter(one => !one.isIdle || one.project === mine)
-    const idle = all.filter(one => one.isIdle && one.project !== mine)
+    // This folder's projects (one, or several directions) lead, the one working
+    // now open; the rest follow by activity.
+    const mineIds = projectIds(here.config)
+    const isMine = (project: string) => mineIds.includes(project)
+    const all = [...viewsOf(snap, eff)].sort((a, b) => Number(isMine(b.project)) - Number(isMine(a.project)))
+    const active = all.filter(one => !one.isIdle || isMine(one.project))
+    const idle = all.filter(one => one.isIdle && !isMine(one.project))
+    const ownActive = active.filter(one => isMine(one.project))
     const open =
       ui.open ??
-      (active.some(one => one.project === mine) ? mine : undefined) ??
+      ownActive.find(one => one.live.length > 0)?.project ??
+      [...ownActive].sort((a, b) => b.lastActive - a.lastActive)[0]?.project ??
       active.find(one => one.live.length > 0)?.project ??
       active[0]?.project
     const set = (change: (one: View) => View) => void update($, view, change)
@@ -632,7 +696,7 @@ export const register: Register = (on, options) => {
     const busy = new Set(all.filter(one => one.live.length).map(one => one.project))
     const order = [
       ...new Set(
-        [mine, ...[...busy].sort(), ...all.map(one => one.project).sort()].filter((one): one is string => Boolean(one)),
+        [...mineIds, ...[...busy].sort(), ...all.map(one => one.project).sort()].filter((one): one is string => Boolean(one)),
       ),
     ]
     const shade = (project?: string) => {
@@ -762,9 +826,10 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
+    const isHidden = here.state === 'missing' && here.cwd ? await isInitHidden($, here.cwd) : false
     const notices = (
       <Box flexDirection="column">
-        {here.state === 'missing' && here.cwd && (
+        {here.state === 'missing' && here.cwd && !isHidden && (
           <Box flexDirection="row" gap={1} alignItems="center">
             <Text color="warning">本项目未初始化</Text>
             <Button key="pane-init" label="初始化" onPress={() => void startInit($, here.cwd)} />
@@ -1060,16 +1125,24 @@ export const register: Register = (on, options) => {
         .filter(one => !snap.runs.some(run => run.kind === 'download' && run.pid === one.pid && machineOf(run, snap.hosts) === host))
         .map(one => ({ host, one })),
     )
+    const ups = loose.filter(({ one }) => one.dir === 'up').length
     const transfers = loose.length > 0 && (
       <Box flexDirection="column">
-        <Text dimColor>下载 {loose.length}</Text>
+        <Text dimColor>
+          {ups === 0 ? `下载 ${loose.length}` : ups === loose.length ? `上传 ${ups}` : `传输 ${loose.length}（下载 ${loose.length - ups} · 上传 ${ups}）`}
+        </Text>
         {loose.map(({ host, one }) => (
           <Box key={`dl-${host.host}-${one.pid}`} flexDirection="row" alignItems="center" gap={1}>
-            <Text color="suggestion">↓</Text>
+            <Text color="suggestion">{one.dir === 'up' ? '↑' : '↓'}</Text>
             <Box flexGrow={1} flexShrink={1}>
               <Text wrap="truncate-middle">
                 {one.name}
-                <Text dimColor> {[bytesText(one.bytes), one.elapsed ? `已 ${short(one.elapsed)}` : ''].filter(Boolean).join(' · ')}</Text>
+                <Text dimColor>
+                  {' '}
+                  {[one.bytes > 0 ? `${one.dir === 'up' ? '已传' : '已下'} ${bytesText(one.bytes)}` : '', one.elapsed ? `用时 ${short(one.elapsed)}` : '']
+                    .filter(Boolean)
+                    .join(' · ')}
+                </Text>
               </Text>
             </Box>
             <Box width={9} flexShrink={0}>
@@ -1157,9 +1230,14 @@ export const register: Register = (on, options) => {
         ...(cpu !== undefined ? [{ label: 'CPU', ratio: cpu }] : []),
         ...(mem !== undefined ? [{ label: 'MEM', ratio: mem }] : []),
       ]
-      // Against the link's speed, or a gigabit where the machine does not say.
+      // Down and up each against the link's speed (it carries both at once);
+      // without a known speed only the rates are told, no bar to misread.
+      const link = net?.speed ? net.speed * 1e6 : undefined
       const netItems = net
-        ? [{ label: 'NET', ratio: (Math.max(net.rx, net.tx) * 8) / ((net.speed ?? 1000) * 1e6), text: `↓${bytesText(net.rx)}/s ↑${bytesText(net.tx)}/s` }]
+        ? [
+            { label: '↓', ratio: link ? (net.rx * 8) / link : 0, text: `${bytesText(net.rx)}/s` },
+            { label: '↑', ratio: link ? (net.tx * 8) / link : 0, text: `${bytesText(net.tx)}/s` },
+          ]
         : []
       const barW = isNarrow ? 34 : 46
       const gaugeOf = (list: { label: string; ratio: number; text?: string }[]) => {

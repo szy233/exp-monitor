@@ -1,7 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Run } from '../types'
-import { bytesText, estimate, eta, hubScript, parse, placeGpus, readOptions, span, transferOf, windowSteps, projects } from './data'
+import { bytesText, estimate, eta, hubScript, parse, placeGpus, projectIds, readOptions, span, transferOf, windowSteps, projects } from './data'
+import { foldersUp } from './register'
 import { clusterRuns, gpuCount, parseSlurm, projectOfDir, slurmSeconds } from './slurm'
 
 const PANE = {
@@ -84,7 +85,7 @@ const WORKERS = { workers: 'local,gpu1,gpu1b,gpu2', clusters: '' }
 
 // The engine beneath the plugin, as each test needs it: a store in memory, the
 // hub's answer, and whatever a test adds.
-function world(on: any, extra: { stdin?: (text: string) => void; model?: string; opened?: string[]; stdout?: string } = {}) {
+function world(on: any, extra: { stdin?: (text: string) => void; model?: string; opened?: string[]; stdout?: string; config?: object } = {}) {
   const stored = new Map<string, unknown>()
   // Two fetches ago, 40 minutes back, the running run stood at step 300.
   stored.set('history', { 'gpu1|tta|g1': [[now - 2410, 300]] })
@@ -105,7 +106,7 @@ function world(on: any, extra: { stdin?: (text: string) => void; model?: string;
     stored.delete(e.key)
     return { value: undefined }
   })
-  on('fs.read', () => ({ value: line({ project: 'tta', title: 'TTA 崩塌机理', workers: ['local', 'gpu1', 'gpu1b', 'gpu2'] }) }))
+  on('fs.read', () => ({ value: line(extra.config ?? { project: 'tta', title: 'TTA 崩塌机理', workers: ['local', 'gpu1', 'gpu1b', 'gpu2'] }) }))
   on('process.run', (_: unknown, e: { init?: { stdin?: string } }) => {
     const stdin = e.init?.stdin ?? ''
     extra.stdin?.(stdin)
@@ -179,8 +180,8 @@ test('the server tab shows each machine once with its GPUs', { options: WORKERS 
   const alts = (await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)
   expect(alts).toContain('0 100% 9G/80G 自己的其他进程；1 0% 0G/80G alice')
   expect((await ui.find({ type: 'Text', text: /■/ }))?.text).toBe('■\u00a0自己的其他进程  ■\u00a0alice')
-  // The network under the meters: 12 MB in and 2.5 MB out over the second.
-  expect(alts).toContain('NET ↓12M/s ↑2.5M/s')
+  // The network under the meters, down and up apart: 12 MB in and 2.5 MB out over the second.
+  expect(alts).toContain('↓ 12M/s ↑ 2.5M/s')
   expect((await ui.find({ type: 'Text', text: /gpu2 连不上/ }))?.text).toContain('Connection refused')
   await ui.press({ key: 'tab-exp' })
   await ui.unmount()
@@ -337,7 +338,7 @@ test('a project opened for the first time asks cc to initialize it, once', { opt
   expect(prompts.length).toBe(1)
 
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /初始化中/ }))?.text).toBe('实验监控初始化中…')
+  expect((await ui.find({ type: 'Text', text: /初始化中/ }))?.text).toBe('初始化中…')
   await ui.unmount()
 })
 
@@ -556,7 +557,7 @@ test('a new session draws the last fetch at once and leads with its own project'
   const fetched: string[] = []
   const stored = world(on, { stdin: text => fetched.push(text) })
   // Another session fetched a minute ago: its snapshot is shared.
-  stored.set('snapshot-v10', {
+  stored.set('snapshot-v11', {
     runs: [{ id: 'o1', project: 'other', stage: 'a', name: 'other-run', host: 'h', where: 'h', status: 'running', step: 1, total: 9, updated: now - 60 }],
     plans: [
       { project: 'tta', title: 'TTA 崩塌机理', stages: [{ id: 'probe', title: '入口探针', status: 'done' }], status: 'done', updated: 1, where: 'local' },
@@ -669,7 +670,7 @@ test('sessions share one fetch: a fresh shared one is adopted, a stale one is re
   await $.command.run(status(''))
   expect(fetched.filter(text => text.includes('@@HUB')).length).toBeGreaterThanOrEqual(1)
   // The fetch is shared under this version's key, and the lock is let go.
-  expect((stored.get('snapshot-v10') as { fetchedAt: number }).fetchedAt).toBeGreaterThan(0)
+  expect((stored.get('snapshot-v11') as { fetchedAt: number }).fetchedAt).toBeGreaterThan(0)
   expect(stored.get('fetch-lock')).toBeUndefined()
 })
 
@@ -707,7 +708,7 @@ test('downloads are found among the processes, and a registered one is measured 
   expect([of('dl').step, of('dl').updated, of('dl').status]).toEqual([4e8, now, 'running'])
   // Its process gone with the bytes short: failed, and says why.
   expect([of('dl2').status, of('dl2').note]).toEqual(['failed', '下载进程已退出，未下完'])
-  expect(parsed.hosts[0]!.transfers).toEqual([{ pid: 31, tool: 'wget', name: 'imagenet.tar', elapsed: 600, bytes: 2001000, rate: 2000000 }])
+  expect(parsed.hosts[0]!.transfers).toEqual([{ pid: 31, tool: 'wget', name: 'imagenet.tar', dir: 'down', elapsed: 600, bytes: 2001000, rate: 2000000 }])
 })
 
 test('the downloads a project did not register show above the projects, with their speed', { options: WORKERS }, async ($, on) => {
@@ -717,7 +718,7 @@ test('the downloads a project did not register show above the projects, with the
   await $.command.run(status(''))
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: /^下载/ }))?.text).toBe('下载 1')
-  expect((await ui.find({ type: 'Text', text: /^Qwen/ }))?.text).toBe('Qwen/Qwen2.5-7B 12M · 已 <30m')
+  expect((await ui.find({ type: 'Text', text: /^Qwen/ }))?.text).toBe('Qwen/Qwen2.5-7B 已下 12M · 用时 <30m')
   expect((await ui.find({ type: 'Text', text: /M\/s$/ }))?.text).toBe('12M/s')
   await ui.unmount()
 })
@@ -775,5 +776,187 @@ test('a rented machine shows as one of the machines, and once stopped stays a da
   await ui.press({ key: 'tab-srv' })
   expect((await ui.find({ type: 'Text', text: /已停止/ }))?.text).toContain('○ ob-train 已停止')
   expect(await ui.find({ type: 'Text', text: /ob-train 连不上/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a running run whose process is gone ends, and one whose process lives is never lost', () => {
+  const out = [
+    '@@HOST local',
+    `@@FILE ${DIR}/tta--live.json`,
+    line({ id: 'live', project: 'tta', stage: 'gate', name: 'live', status: 'running', step: 5, total: 10, pid: 41, started: now - 9000, updated: now - 8 * 3600 }),
+    `@@FILE ${DIR}/tta--dead.json`,
+    line({ id: 'dead', project: 'tta', stage: 'gate', name: 'dead', status: 'running', step: 5, total: 10, pid: 42, started: now - 9000, updated: now - 600 }),
+    `@@FILE ${DIR}/tta--full.json`,
+    line({ id: 'full', project: 'tta', stage: 'gate', name: 'full', status: 'running', step: 10, total: 10, pid: 43, started: now - 9000, updated: now - 600 }),
+    `@@FILE ${DIR}/tta--reused.json`,
+    line({ id: 'reused', project: 'tta', stage: 'gate', name: 'reused', status: 'running', pid: 44, started: now - 9000, updated: now - 600 }),
+    `@@FILE ${DIR}/tta--far.json`,
+    line({ id: 'far', project: 'tta', stage: 'gate', name: 'far', status: 'running', pid: 45, host: 'gpu7', started: now - 9000, updated: now - 600 }),
+    `@@FILE ${DIR}/tta--wait.json`,
+    line({ id: 'wait', project: 'tta', stage: 'gate', name: 'wait', status: 'queued', updated: now - 3 * 86400 }),
+    `@@ALIVE ${DIR}/tta--live.json 1 ${now - 9100}`,
+    `@@ALIVE ${DIR}/tta--dead.json 0 -`,
+    `@@ALIVE ${DIR}/tta--full.json 0 -`,
+    `@@ALIVE ${DIR}/tta--reused.json 1 ${now - 60}`,
+    `@@ALIVE ${DIR}/tta--far.json 0 -`,
+    '@@SYS ps 64 1 1000 900',
+  ].join('\n')
+  const parsed = parse(out)
+  const of = (id: string) => parsed.runs.find(run => run.id === id)!
+  expect([of('live').status, of('live').alive]).toEqual(['running', true])
+  expect([of('dead').status, of('dead').note]).toEqual(['killed', '进程已结束，未上报结果'])
+  expect(of('full').status).toBe('done')
+  // A process younger than the run took over its pid: the run's own is gone.
+  expect(of('reused').status).toBe('killed')
+  // A run on another machine is not judged by this one's processes.
+  expect([of('far').status, of('far').alive]).toEqual(['running', undefined])
+  const opts = readOptions({})
+  const view = projects({ runs: parsed.runs, plans: [], hosts: parsed.hosts, digests: {}, fetchedAt: now, isFetching: false }, opts)[0]!
+  // Silent for 8 hours, but its process lives: still running. A run queued three days ago is lost.
+  expect(view.live.map(run => run.id)).toEqual(['live', 'far'])
+  expect(view.lost.map(run => run.id)).toEqual(['wait'])
+  expect(view.queued.length).toBe(0)
+})
+
+test('a transfer is measured over the sampled seconds, with its children, and knows its direction', () => {
+  const parsed = parse(
+    [
+      '@@HOST local',
+      '@@NET 0 0 30000000 3000000 1000 3',
+      '@@DL 7 600 100 5000 30100 905000 3 rsync -a /data/ckpt/ gpu7:/backup/ckpt/',
+      '@@DL 8 600 0 0 9000000 300000000 3 /usr/bin/hf download Qwen/Qwen2.5-7B',
+      '@@SYS ps 64 1 1000 900',
+    ].join('\n'),
+  )
+  expect(parsed.hosts[0]!.net).toEqual({ rx: 10000000, tx: 1000000, speed: 1000 })
+  const [up, down] = parsed.hosts[0]!.transfers!
+  // An upload: what it read so far, and its rate as the larger side over three seconds.
+  expect([up!.dir, up!.bytes, up!.rate]).toEqual(['up', 30100, 300000])
+  // A download: what it wrote, not what it read (its own libraries included).
+  expect([down!.dir, down!.bytes, down!.rate]).toEqual(['down', 300000000, 100000000])
+  // A registered download's folder held 1 GB before it began: that is not its progress.
+  const sized = parse(
+    [
+      '@@HOST local',
+      `@@FILE ${DIR}/tta--dl.json`,
+      line({ id: 'dl', project: 'tta', stage: 'data', name: 'm', kind: 'download', path: '/d', status: 'running', total: 1e9, base: 1e9, pid: 9 }),
+      `@@SIZE ${now} 1 ${DIR}/tta--dl.json 1250000000`,
+    ].join('\n'),
+  )
+  expect(sized.runs[0]!.step).toBe(2.5e8)
+})
+
+test('one folder may hold several directions: each leads, and the band counts the others', { options: WORKERS }, async ($, on) => {
+  const stdout = STDOUT.replace(
+    '@@HOST gpu1b',
+    `@@FILE ${DIR}/side--s1.json\n${line({ id: 's1', project: 'side', stage: 'probe', name: 'side-run', status: 'running', step: 1, total: 4, started: now - 600, updated: now - 5 })}\n@@HOST gpu1b`,
+  )
+  world(on, { stdout, config: { project: 'tta', title: 'TTA 崩塌机理', projects: [{ project: 'side', title: '旁支' }], workers: ['local', 'gpu1'] } })
+  expect(projectIds({ project: 'tta', projects: ['side', { project: 'third' }, 'side'] })).toEqual(['tta', 'side', 'third'])
+  await $.session.start({ cwd: '/home/me/research/tta', surface: 'desktop', isInteractive: true })
+  await $.command.run(status(''))
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ type: 'Text', text: /运行中/ }))?.text).toContain('2 运行中')
+  expect((await band.find({ type: 'Text', text: /运行中/ }))?.text).toContain('另 1 个方向在跑')
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Both of the folder's projects come before any other.
+  const titles = (await pane.findAll({ type: 'Text', text: /^(TTA 崩塌机理|side)/ })).map(one => one.text)
+  expect(titles.length).toBeGreaterThanOrEqual(2)
+  await pane.unmount()
+})
+
+test('the offer to initialize folds to one word, and can be hidden for the folder', { options: { autoInit: false } }, async ($, on) => {
+  const stored = new Map<string, unknown>()
+  on('command.register', () => ({ value: { command: 'exp' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.read', () => {
+    throw new Error('ENOENT')
+  })
+  on('fs.list', () => ({ value: [{ name: '.git', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
+  on('store.get', (_, e) => ({ value: stored.get(e.key) }))
+  on('store.set', (_, e) => {
+    stored.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('clock.every', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+
+  await $.session.start({ cwd: '/home/me/research/proj', surface: 'desktop', isInteractive: true })
+  let ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^实验 ▸$/ }))?.text).toBe('实验 ▸')
+  // The offer is there, drawn only under the pointer.
+  expect((await ui.find({ type: 'Button', key: 'exp-init' }))?.props.label).toBe('初始化')
+  await ui.press({ key: 'exp-hide' })
+  await ui.unmount()
+  expect(stored.get('hide-init')).toEqual(['/home/me/research/proj'])
+  ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /实验 ▸|未初始化/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an initialization cc never finished is offered again, not shown as under way for good', { options: { autoInit: false } }, async ($, on) => {
+  const stored = new Map<string, unknown>()
+  const cwd = '/home/me/research/lab'
+  // Asked for two hours ago, in an earlier session; no config was written.
+  stored.set(`init:${cwd}`, Math.floor(Date.now() / 1000) - 7200)
+  on('command.register', () => ({ value: { command: 'exp' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.read', () => {
+    throw new Error('ENOENT')
+  })
+  on('fs.list', () => ({ value: [{ name: '.git', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
+  on('store.get', (_, e) => ({ value: stored.get(e.key) }))
+  on('store.set', (_, e) => {
+    stored.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    stored.delete(e.key)
+    return { value: undefined }
+  })
+  on('clock.every', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.session.start({ cwd, surface: 'desktop', isInteractive: true })
+  let ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /初始化中/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'exp-init' }))?.props.label).toBe('初始化')
+  // Asked for again: under way, with a way to ask once more or hide it.
+  await ui.press({ key: 'exp-init' })
+  await ui.unmount()
+  ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /初始化中/ }))?.text).toBe('初始化中…')
+  expect((await ui.find({ type: 'Button', key: 'exp-init' }))?.props.label).toBe('重新初始化')
+  await ui.press({ key: 'exp-hide' })
+  await ui.unmount()
+  ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /初始化中|实验 ▸/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a session in a worktree or a subfolder reads the config of its project', async ($, on) => {
+  const root = '/home/me/research/lab'
+  expect(foldersUp(`${root}/.claude/worktrees/b1`)).toEqual([`${root}/.claude/worktrees/b1`, `${root}/.claude/worktrees`, `${root}/.claude`, root, '/home/me/research'])
+  expect(foldersUp('/home/me')).toEqual([])
+  on('command.register', () => ({ value: { command: 'exp' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.read', (_, e) => {
+    if (e.path === `${root}/.claude/exp-monitor.json`) return { value: line({ project: 'lab', title: 'Lab 项目', workers: ['local'] }) }
+    throw new Error('ENOENT')
+  })
+  on('fs.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', () => ({ value: undefined }))
+  on('clock.every', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  await $.session.start({ cwd: `${root}/.claude/worktrees/b1`, surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /初始化/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /Lab 项目/ }))?.text).toContain('Lab 项目')
   await ui.unmount()
 })

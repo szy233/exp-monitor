@@ -28,6 +28,16 @@ from the hub's `~/.exp_status/` when missing), and `nvidia-smi --query-gpu=name,
 The pane reloads the file by itself; `/exp-init` asks for initialization again. A folder that is
 no experiment project gets `{"skip": true}`, which hides the pane's band there.
 
+**Several directions in one folder.** When the person opens a new direction in a folder that
+already has a project (a second line of work in the same repository), do not replace `project`:
+add the new id to `projects`, give it its own plan (step 1, `--project <new id>`) and report its
+runs under that id. The pane leads with every project the folder lists and opens the one with
+work running; the band speaks for that one and counts the others.
+
+```json
+{"project": "drift", "title": "漂移模型", "projects": [{"project": "drift-guide", "title": "引导"}], "workers": ["local"]}
+```
+
 ## 1. Design the stages (once per project, and again when the plan changes)
 
 Read the project before writing anything: its README / CLAUDE.md, the storyline or paper
@@ -74,12 +84,17 @@ Every job you start on any server must report, with the project and one of the p
   ```
 
   Leaving the block marks it done; an exception marks it failed with the error.
-- **Anything else**: report from the launching shell around the command.
+- **Anything else**: wrap the command. The run is registered with the command's own pid, kept
+  fresh while it runs, and ends done or failed by its exit code (killed on a signal):
 
   ```bash
-  R="python3 ~/.exp_status/exp_status.py --project tta --id eval-c10"
-  $R --stage gate --status running --total 1 && cmd ... && $R --status done || $R --status failed --note "exit $?"
+  nohup python3 ~/.exp_status/exp_status.py --project tta --id eval-c10 --stage gate --total 1 -- bash eval.sh --seed 0 > eval.log 2>&1 &
   ```
+
+  The command may still report its step with `--id eval-c10 --step N`; the wrapper keeps it.
+  Registering by hand (`--status running`) is only for a job you cannot wrap: then give its
+  `--pid` (`$!` after starting it in the background). A running run without a pid can never be
+  told apart from a dead one, and the pane can only call it lost hours later.
 
 The pane shows which GPUs a run is on (`gpu-b:2`). Inside the training process `ExpStatus`
 records its pid and `CUDA_VISIBLE_DEVICES` by itself. When you register a run from outside it
@@ -92,7 +107,10 @@ python3 ~/.exp_status/exp_status.py --project tta --id lr3-s1 --stage gate --sta
 ```
 
 Use a distinct `--id` per run (stage, config, seed). Queued jobs may be reported up front with
-`--status queued`. Do not delete status files of finished runs; `--clear <id>` removes one the
+`--status queued`; one still queued two days later counts as lost, so start it or `--clear` it.
+The pane checks the pid of every running run on its machine at each refresh: a run whose process
+is gone without reporting its end shows as ended (中止, "进程已结束，未上报结果"), or done if it
+had reached its total. Do not delete status files of finished runs; `--clear <id>` removes one the
 person asks to drop.
 
 A job registered after it started (a sidecar, a run picked up mid-training) has no true start:

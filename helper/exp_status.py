@@ -18,9 +18,16 @@ A project's stages (written once, by cc, from the project's storyline):
         {"id": "gate", "title": "Gate", "goal": "单数据集验证主结论"},
     ])
 
-Shell / CLI (e.g. for non-Python jobs):
+Shell / CLI (e.g. for non-Python jobs). Best, wrap the command: the run is
+registered with the command's pid, kept fresh while it runs, and marked done or
+failed by its exit code, so the pane never shows a dead job as running:
 
-    python exp_status.py --project tta --id smoke-1 --stage smoke --status running --step 10 --total 100
+    python exp_status.py --project tta --id smoke-1 --stage smoke -- bash run.sh --seed 1
+
+Or by hand (give --pid when the job runs in the background, so the pane can
+tell when it is gone):
+
+    python exp_status.py --project tta --id smoke-1 --stage smoke --status running --step 10 --total 100 --pid $!
     python exp_status.py --id smoke-1 --status done
     python exp_status.py --clear smoke-1
     python exp_status.py --project tta --plan plan.json     # or --current gate to move on
@@ -43,6 +50,7 @@ which should be one of that project's plan stage ids.
 import argparse
 import json
 import os
+import sys
 import tempfile
 import time
 
@@ -81,7 +89,9 @@ class ExpStatus:
             **_slurm(slurm_job),
             **_where(gpu, own=True),
             # A download: total in bytes, the pane measures the folder itself.
-            **({"kind": "download", "path": os.path.abspath(os.path.expanduser(download))} if download else {}),
+            **({"kind": "download", "path": os.path.abspath(os.path.expanduser(download)),
+                "base": old.get("base", _size(download)) if old.get("status") == "running" else _size(download)}
+               if download else {}),
         }
         self._write()
 
@@ -242,6 +252,67 @@ def _rental(root, alias, ssh, proxy, p):
         f.write(" ".join(x for x in parts if x) + "\n")
 
 
+def _size(path):
+    """Bytes under a folder now: what was there before a download is not the download's."""
+    root = os.path.abspath(os.path.expanduser(path))
+    if os.path.isfile(root):
+        return os.path.getsize(root)
+    total = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _wrap(path, data, cmd, beat=60.0):
+    """Run `cmd` as the run: its pid recorded, a heartbeat while it runs, its exit code its end."""
+    import signal
+    import subprocess
+    try:
+        child = subprocess.Popen(cmd)
+    except OSError as e:
+        data.update({"status": "failed", "note": f"无法启动：{e}"[:200], "finished": int(time.time()),
+                     "updated": int(time.time())})
+        _dump(path, data)
+        return 127
+    now = int(time.time())
+    data.update({"status": "running", "pid": child.pid, "started": now, "updated": now})
+    data.pop("finished", None)
+    _dump(path, data)
+    stop = {"sig": None}
+
+    def forward(sig, _frame):
+        stop["sig"] = sig
+        child.send_signal(sig)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, forward)
+    while True:
+        try:
+            code = child.wait(timeout=beat)
+            break
+        except subprocess.TimeoutExpired:
+            # The job may update its own step through the CLI: keep what it wrote.
+            latest = _load(path) or data
+            latest["updated"] = int(time.time())
+            _dump(path, latest)
+    end = _load(path) or data
+    end["finished"] = end["updated"] = int(time.time())
+    if stop["sig"] is not None:
+        end.update({"status": "killed", "note": f"signal {stop['sig']}"})
+    elif code == 0:
+        end["status"] = "done"
+        if end.get("total"):
+            end["step"] = end["total"]
+    else:
+        end.update({"status": "failed", "note": end.get("note") if end.get("status") == "failed" else f"exit {code}"})
+    _dump(path, end)
+    return code
+
+
 def _safe(id):
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in str(id))
 
@@ -286,7 +357,11 @@ def main():
     p.add_argument("--metric", action="append", default=[], help="key=value, repeatable")
     p.add_argument("--clear", metavar="ID", help="delete a run's status file")
     p.add_argument("--dir", default=DEFAULT_DIR)
-    a = p.parse_args()
+    argv = sys.argv[1:]
+    cmd = argv[argv.index("--") + 1:] if "--" in argv else None
+    a = p.parse_args(argv[:argv.index("--")] if cmd is not None else argv)
+    if cmd is not None and (not cmd or not a.id):
+        p.error("wrap a command as: --id ID [--stage ...] -- CMD ARGS")
     root = os.path.expanduser(a.dir)
     if a.rental:
         _rental(root, a.rental, a.ssh, a.proxy, p)
@@ -315,7 +390,7 @@ def main():
     if a.download:
         data.update({"kind": "download", "path": os.path.abspath(os.path.expanduser(a.download))})
         if not os.path.exists(path):
-            data.update({"stage": "download", "status": "running"})
+            data.update({"stage": "download", "status": "running", "base": _size(a.download)})
     if a.pid:
         data["pid"] = a.pid
     for key in ("stage", "name", "status", "note"):
@@ -334,6 +409,8 @@ def main():
     data.update(_slurm(a.slurm_job))
     data.update(_where(a.gpu, a.host))
     data["updated"] = now
+    if cmd is not None:
+        sys.exit(_wrap(path, data, cmd))
     _dump(path, data)
 
 

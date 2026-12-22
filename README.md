@@ -125,7 +125,17 @@ Claude then:
 5. lists the training or launch scripts that should report, and asks before changing them.
 
 In a folder that is not an experiment project, Claude writes `{"skip": true}` there instead and the
-pane stays out of the way.
+pane stays out of the way. Until a folder is initialized the band above the prompt is one quiet
+`实验 ▸`; pointing at it offers to initialize, or to stop offering in that folder.
+
+The config is found in the session's folder or any folder above it, so a session in a git worktree
+(`<project>/.claude/worktrees/<name>`, where the untracked config is missing) or a subfolder uses its
+project's. One folder can carry several lines of work: list the others under `projects`, each with
+its own plan, and the pane leads with all of them.
+
+```json
+{"project": "tta", "title": "TTA", "projects": [{"project": "tta-probe", "title": "Probe"}], "workers": ["local"]}
+```
 
 ### 5. Make jobs report
 
@@ -143,12 +153,16 @@ with ExpStatus("gate-lr3e-4-s0", project="tta", stage="gate", name="lr3e-4 s0", 
 # leaving the block marks the job done; an exception marks it failed, with the error
 ```
 
-From a shell, around any command:
+From a shell, wrapping any command: the reporter starts it, records its pid, keeps the record
+fresh while it runs and marks it done, failed (`exit N`) or killed by how it ends:
 
 ```bash
-R="python3 ~/.exp_status/exp_status.py --project tta --id eval-c10"
-$R --stage gate --status running --total 1 && ./eval.sh && $R --status done || $R --status failed --note "exit $?"
+python3 ~/.exp_status/exp_status.py --project tta --id eval-c10 --stage gate --total 1 -- ./eval.sh --seed 0
 ```
+
+The pane checks the pid of every running job at each refresh: a job whose process is gone without
+reporting its end shows as ended, not running. A job registered by hand (`--status running`) should
+pass `--pid` for the same check; without one it only counts as lost after `lostHours`.
 
 Once the skill is installed, Claude adds this to the jobs it starts.
 

@@ -35,6 +35,10 @@ export type Run = {
   /** A download: its step and total are bytes, measured on the folder at `path`. */
   kind?: 'download'
   path?: string
+  /** A download: bytes the folder held before it began, left out of its step. */
+  base?: number
+  /** Whether the run's process was found alive on its machine at the last fetch; unknown without a pid. */
+  alive?: boolean
 }
 
 /** One of the person's jobs on a Slurm cluster, as squeue or sacct tells it. */
@@ -137,7 +141,7 @@ export type HostState = {
   cluster?: ClusterState
   /** The account the hub reaches it as: its processes are the person's own. */
   me?: string
-  /** Network in and out, bytes a second, and the fastest link in Mb/s when known. */
+  /** Network in and out, bytes a second over a few seconds, and the link's speed in Mb/s when known. */
   net?: { rx: number; tx: number; speed?: number }
   /** The person's downloads and copies running on it. */
   transfers?: Transfer[]
@@ -151,7 +155,9 @@ export type Transfer = {
   tool: string
   /** What it fetches, in a few words: a repository, a file name. */
   name: string
-  /** Seconds it has run, bytes it has read, and bytes a second just now. */
+  /** Down to this machine, or up from it. */
+  dir?: 'down' | 'up'
+  /** Seconds it has run, bytes it has moved so far, and bytes a second just now. */
   elapsed: number
   bytes: number
   rate: number
@@ -207,6 +213,8 @@ export type View = {
 /** `<project>/.claude/exp-monitor.json`, written by cc when it initializes the project. */
 export type ProjectConfig = {
   project?: string
+  /** More directions the same folder works on: ids, or ids with a title. */
+  projects?: (string | { project: string; title?: string })[]
   title?: string
   hub?: string
   workers?: string[]

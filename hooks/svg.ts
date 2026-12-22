@@ -269,7 +269,8 @@ export function meters(items: { label: string; ratio: number; text?: string }[],
     parts.push(
       `<text x="${x}" y="${h / 2}" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${HUE.label}">${esc(item.label)}</text>`,
       `<rect x="${x + labelW}" y="${h / 2 - 3}" width="${barW}" height="6" rx="3" fill="${HUE.track}"/>`,
-      ratio > 0 ? `<rect x="${x + labelW}" y="${h / 2 - 3}" width="${Math.max(6, ratio * barW).toFixed(1)}" height="6" rx="3" fill="${fill}"/>` : '',
+      // A level is drawn at its size: a floor of 6 px read 1% as 13%. A sliver keeps a trace visible.
+      ratio > 0 ? `<rect x="${x + labelW}" y="${h / 2 - 3}" width="${Math.max(1.5, ratio * barW).toFixed(1)}" height="6" rx="${ratio * barW < 6 ? 0.75 : 3}" fill="${fill}"/>` : '',
       `<text x="${x + labelW + barW + 4}" y="${h / 2}" dominant-baseline="central" font-family="${FONT}" font-size="${size}" fill="${HUE.label}">${value}</text>`,
     )
     x += labelW + barW + 4 + Math.max(textWidth('100%', size), textWidth(value, size)) + gap
